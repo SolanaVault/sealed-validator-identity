@@ -19,9 +19,9 @@ firewall and passwords don't matter for that. This has happened to bare-metal cu
 
 svi removes the plaintext key from the disk:
 
-- **On disk** the key exists only **sealed**: encrypted with a passphrase
-  ([age](https://age-encryption.org), scrypt). A rescue boot or disk image finds a file that is
-  useless without the passphrase.
+- **On disk** the key exists only **sealed**: encrypted ([age](https://age-encryption.org)) to a
+  master key, which itself is encrypted with your passphrase (scrypt). A rescue boot or disk image
+  finds files that are useless without the passphrase.
 - **In RAM** (`/run`, tmpfs) the key exists in plaintext only after you **unseal** it, and only until
   the next reboot or `svi wipe`. svi refuses to write it anywhere that isn't RAM, or while swap could
   page it to disk.
@@ -35,7 +35,10 @@ Be clear about this before relying on it:
 - **A live attacker with root on the running server.** The plaintext key is in RAM and in the
   validator's memory; root can read both, and can capture your passphrase as you type it. svi
   protects the key **at rest**, not on a compromised running host. No local tool can: the validator
-  needs the key in plaintext to sign.
+  needs the key in plaintext to sign. Its companion
+  [validator-key-tripwire](https://github.com/SolanaVault/validator-key-tripwire) (`vkt`) raises
+  the bar there: it refuses and reports every read of the unsealed key by anything but your
+  validator and svi, and can't be switched off without its own password.
 - **A weak passphrase.** A stolen sealed file can be attacked offline with unlimited guesses. Use
   6+ random words or 20+ random characters, and keep the passphrase off the server.
 - **Copies you already made.** A plaintext key that has been on a disk may survive deletion (see
@@ -109,6 +112,12 @@ DISK 3Fh2...Ab1c  /home/sol/vote-account-keypair.json
 -- 3 keypair file(s) found
 -- 1 plaintext copy/copies of the identity 7xKX...q9Ff on disk
 ```
+
+## Status
+
+Young software: use it, but watch the first runs. Tested in production on Firedancer (Ubuntu 26.04),
+including failover and failback with on-demand-standby. The Agave commands below follow Agave's
+documentation but have not been run with svi yet: please report how it goes.
 
 ## Install
 
