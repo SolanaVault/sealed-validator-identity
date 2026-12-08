@@ -59,6 +59,7 @@ svi wait [NAME] [--timeout S]                    block until NAME (default ident
 svi verify                                       passphrase -> check every sealed file opens
 svi passwd                                       change the passphrase
 svi audit [--exclude DIR]... [PATH...]           find plaintext keypair files (default: /)
+svi pubkey                                       the unsealed identity's pubkey (for other tools)
 ```
 
 **One passphrase for everything.** `svi init` creates a master key (an age X25519 key) and seals
@@ -96,7 +97,14 @@ sudo svi run cherry-api-token -- ods failover --yes
 `svi run` unseals the named secrets (default: `identity`), runs the command, and wipes them again
 when it ends, also when it fails or is interrupted. The identity path is also in `$SVI_IDENTITY`.
 Secrets that were already unsealed before stay unsealed. After `set-identity` the validator keeps
-the key in its own memory, so the file can go.
+the key in its own memory, so the file can go. COMMAND is always run as a program, never as a shell
+builtin inside svi.
+
+**With vkt:** a command started by `svi run` gets no access through svi. When the secret is already
+unsealed, `svi run` asks for no passphrase, so "svi started it" proves nothing: anyone with root
+could run `svi run -- cat /run/svi/identity.json`. vkt's `svi` preset therefore allows only svi
+itself and its own helpers (age, shred, cmp, its key check). Give the command its own rule (the
+validator binaries have one already), or `vkt disable` around it.
 
 ### Finding plaintext copies: `svi audit`
 
@@ -127,7 +135,7 @@ sudo /opt/src/sealed-validator-identity/install.sh      # -> /usr/local/sbin/svi
 sudo svi init                                            # choose the passphrase
 ```
 
-`/etc/svi/svi.conf`:
+`/etc/svi/svi.conf` (read as `KEY=VALUE` lines, never run as shell code):
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -198,7 +206,9 @@ sudo ln -s /run/svi/doublezero-id /root/.config/doublezero/id.json              
 ```
 
 From then on: `sudo svi run doublezero-id -- doublezero <command>`. Tested with DoubleZero 0.43
-(IBRL and multicast tunnels unaffected).
+(IBRL and multicast tunnels unaffected). With vkt enforcing, the `doublezero` CLI needs its own
+allow rule (`exe /usr/bin/doublezero` in `/etc/vkt/allow.d/`), or `vkt disable` around the rare CLI
+commands that sign.
 
 ## Removing the plaintext
 

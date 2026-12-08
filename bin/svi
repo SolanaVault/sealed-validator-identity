@@ -15,18 +15,30 @@
 #   svi passwd                                      change the passphrase
 #   svi audit [--exclude DIR]... [PATH...]          find plaintext keypair files (default: /)
 #   svi path NAME / svi is-sealed NAME              for other tools: unsealed path / exit 0 if sealed
+#   svi pubkey                                      the unsealed identity's pubkey (for other tools)
 #
 # Settings: /etc/svi/svi.conf (or SVI_CONF=FILE), see config/svi.conf.example.
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.2.0
+SVI_VERSION=0.2.1
 SELF=$(readlink -f "$0")
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 KEYPY=$ROOT/lib/svi_key.py
+# helpers come from the system, never from the caller's PATH
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
-# shellcheck disable=SC1090
-[ -r "$SVI_CONF" ] && . "$SVI_CONF"
+# The config is read as KEY=VALUE lines, never run as shell code: who can write it must not be able
+# to run code inside svi. (vkt also refuses the key to an svi started with SVI_* in its environment.)
+read_conf(){ local k v
+  [ -r "$SVI_CONF" ] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER) ;; *) continue ;; esac
+    v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"}
+    case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
+    printf -v "$k" '%s' "$v"
+  done < "$SVI_CONF"; }
+read_conf
 SVI_DIR=${SVI_DIR:-/etc/svi}            # sealed files + master.age (disk)
 SVI_RUN=${SVI_RUN:-/run/svi}            # unsealed files (must be RAM)
 SVI_OWNER=${SVI_OWNER:-root}
@@ -108,6 +120,7 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
   [ -n "$in" ] || die "usage: svi seal KEYPAIR | svi seal --secret NAME FILE   [--remove-plaintext]"
   need age openssl python3 shred; need_master
   [ -f "$in" ] || die "$in: no such file"
+  case "$(readlink -f "$in")/" in "$(readlink -f "$SVI_RUN")"/*) die "$in is an unsealed copy: it is sealed already" ;; esac
   [ -s "$in" ] || die "$in is empty"
   if [ "$name" = identity ]; then
     pk=$(keypy check "$in") || die "$in is not a usable Solana keypair"
@@ -208,7 +221,8 @@ cmd_run(){ local names=() n mine=() rc
     open_master
     for n in "${mine[@]}"; do unseal_one "$n" >&2; done
     shred_f "$MKEY"; MKEY=""; fi
-  SVI_IDENTITY=$(plain_of identity) "$@" && rc=0 || rc=$?
+  # through env: COMMAND is always a program, never a shell builtin or function running inside svi
+  SVI_IDENTITY=$(plain_of identity) env -- "$@" && rc=0 || rc=$?
   [ ${#mine[@]} -eq 0 ] || { cmd_wipe "${mine[@]}" >&2; echo "svi: wiped again after the command" >&2; }
   return "$rc"; }
 
@@ -248,6 +262,8 @@ case "${1:-}" in
   verify) shift; cmd_verify ;;
   passwd) shift; cmd_passwd ;;
   audit) shift; cmd_audit "$@" ;;
+  pubkey) f=$(plain_of identity); [ -e "$f" ] || { echo "svi: identity not unsealed (svi unseal)" >&2; exit 3; }
+          pk=$(keypy check "$f") && check_pub "$pk" || die "$f is not the expected keypair"; echo "$pk" ;;
   path) valid_name "${2:?usage: svi path NAME}"; plain_of "$2" ;;
   is-sealed) valid_name "${2:?usage: svi is-sealed NAME}"; [ -f "$(sealed_of "$2")" ] ;;
   version|--version) echo "svi $SVI_VERSION" ;;

@@ -1,4 +1,4 @@
-# /etc/svi/svi.conf - settings for svi (sealed-validator-identity). Sourced by bash.
+# /etc/svi/svi.conf - settings for svi (sealed-validator-identity). KEY=VALUE lines (read as data, not run).
 
 # Written by `svi init`: the public half of the master key. Sealing encrypts to it.
 SVI_RECIPIENT=

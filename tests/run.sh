@@ -99,7 +99,19 @@ t  "run NAME: token for one command" pty "$P" "$SVI" run cherry-api-token -- cat
 t  "  ... token wiped, identity never unsealed" test ! -e "$UT" -a ! -e "$U"
 pty "$P" "$SVI" unseal identity >/dev/null 2>&1
 t  "run: leaves an already-unsealed identity alone" sh -c "'$SVI' run -- true </dev/null && [ -e '$U' ]"
+# shellcheck disable=SC2016
+tf "run: COMMAND is a program, never a builtin inside svi" sh -c "'$SVI' run -- eval 'echo X >&2' </dev/null"
+t  "pubkey: the unsealed identity's pubkey" sh -c "[ \"\$('$SVI' pubkey)\" = '$PK' ]"
+tf "seal: refuses to seal an unsealed copy" "$SVI" seal --secret again "$U"
+t  "  ... nothing written" test ! -e "$DISK/sealed/again.age"
 "$SVI" wipe >/dev/null
+tf "pubkey: exit 3 while sealed" "$SVI" pubkey
+
+# --- the config is data, never code
+cp "$SVI_CONF" "$DISK/conf.bak"
+printf 'X=$(touch %q)\nSVI_OWNER=$(touch %q)\n' "$DISK/pwned" "$DISK/pwned2" >> "$SVI_CONF"
+t  "config: shell code in it never runs" sh -c "'$SVI' status >/dev/null 2>&1; [ ! -e '$DISK/pwned' ] && [ ! -e '$DISK/pwned2' ]"
+cp "$DISK/conf.bak" "$SVI_CONF"
 
 # --- for other tools
 t  "path: identity" test "$("$SVI" path identity)" = "$U"
