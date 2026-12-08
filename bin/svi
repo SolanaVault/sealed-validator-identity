@@ -14,6 +14,7 @@
 #   svi verify                                      passphrase -> check every sealed file opens
 #   svi passwd                                      change the passphrase
 #   svi audit [--exclude DIR]... [PATH...]          find plaintext keypair files (default: /)
+#   svi path NAME / svi is-sealed NAME              for other tools: unsealed path / exit 0 if sealed
 #
 # Settings: /etc/svi/svi.conf (or SVI_CONF=FILE), see config/svi.conf.example.
 set -euo pipefail
@@ -247,6 +248,8 @@ case "${1:-}" in
   verify) shift; cmd_verify ;;
   passwd) shift; cmd_passwd ;;
   audit) shift; cmd_audit "$@" ;;
+  path) valid_name "${2:?usage: svi path NAME}"; plain_of "$2" ;;
+  is-sealed) valid_name "${2:?usage: svi is-sealed NAME}"; [ -f "$(sealed_of "$2")" ] ;;
   version|--version) echo "svi $SVI_VERSION" ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; exit 64 ;;
 esac

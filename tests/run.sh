@@ -101,6 +101,12 @@ pty "$P" "$SVI" unseal identity >/dev/null 2>&1
 t  "run: leaves an already-unsealed identity alone" sh -c "'$SVI' run -- true </dev/null && [ -e '$U' ]"
 "$SVI" wipe >/dev/null
 
+# --- for other tools
+t  "path: identity" test "$("$SVI" path identity)" = "$U"
+t  "path: a secret" test "$("$SVI" path cherry-api-token)" = "$UT"
+t  "is-sealed: yes" "$SVI" is-sealed cherry-api-token
+tf "is-sealed: no" "$SVI" is-sealed vultr-api-key
+
 # --- verify / passwd
 t  "verify: all sealed files open" pty "$P" "$SVI" verify
 t  "passwd: change the passphrase" pty "$P,$P2,$P2,$P2" "$SVI" passwd
