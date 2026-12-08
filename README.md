@@ -1,0 +1,194 @@
+# sealed-validator-identity
+
+**Keep your Solana validator's identity keypair encrypted on disk, and in plaintext only in RAM
+while it runs.**
+
+Command: `svi` (**s**ealed **v**alidator **i**dentity). Works with Agave and Firedancer, with or
+without [on-demand-standby](https://github.com/SolanaVault/on-demand-standby) (`ods`).
+
+## Why
+
+Your validator's identity key is a *hot* key: the validator signs with it every few hundred
+milliseconds, so it has to be readable on the server. Usually that means a plaintext JSON file on
+the server's disk, for years.
+
+That disk belongs to your hosting provider. Anyone who gets into their control plane (an attacker,
+a rogue employee, a leaked API token) can reboot your server into a rescue system, or snapshot or
+reinstall it, and read every file on it **without ever logging in to your OS**. Your SSH keys,
+firewall and passwords don't matter for that. This has happened to bare-metal customers.
+
+svi removes the plaintext key from the disk:
+
+- **On disk** the key exists only **sealed**: encrypted with a passphrase
+  ([age](https://age-encryption.org), scrypt). A rescue boot or disk image finds a file that is
+  useless without the passphrase.
+- **In RAM** (`/run`, tmpfs) the key exists in plaintext only after you **unseal** it, and only until
+  the next reboot or `svi wipe`. svi refuses to write it anywhere that isn't RAM, or while swap could
+  page it to disk.
+- **After a reboot** the server has no usable key until you log in and run `svi unseal`. That is the
+  point: a reboot you didn't do (a rescue boot, for example) yields nothing.
+
+## What svi does not protect against
+
+Be clear about this before relying on it:
+
+- **A live attacker with root on the running server.** The plaintext key is in RAM and in the
+  validator's memory; root can read both, and can capture your passphrase as you type it. svi
+  protects the key **at rest**, not on a compromised running host. No local tool can: the validator
+  needs the key in plaintext to sign.
+- **A weak passphrase.** A stolen sealed file can be attacked offline with unlimited guesses. Use
+  6+ random words or 20+ random characters, and keep the passphrase off the server.
+- **Copies you already made.** A plaintext key that has been on a disk may survive deletion (see
+  [Removing the plaintext](#removing-the-plaintext)). svi stops future exposure; it can't undo past
+  exposure. `svi audit` finds the copies that are still visible as files.
+
+Keep the withdraw authority of your vote account and stake **off the server** in any case (a
+hardware wallet), and keep only a few days of vote fees in the identity account. Then a stolen
+identity key costs that balance, not your stake.
+
+## Commands
+
+```
+svi seal KEYPAIR [-o SEALED] [--remove-plaintext]   encrypt KEYPAIR with a passphrase
+svi unseal [SEALED]                                  passphrase -> plaintext keypair in RAM
+svi wipe                                             shred the RAM copy and verify it is gone
+svi status                                           where things are; exit 0 = unsealed and safe
+svi wait [--timeout S]                               block until unsealed (for systemd units)
+svi audit [--exclude DIR]... [PATH...]               find plaintext keypair files (default: /)
+```
+
+Every command checks that a keypair is a real Solana keypair (its private half produces its public
+half) and, once `SVI_PUBKEY` is set, that it is **your** identity. svi refuses any other key.
+
+```
+$ sudo svi seal /home/sol/validator-keypair.json
+sealing 7xKX...q9Ff
+Choose a strong passphrase: ...
+Enter passphrase (leave empty to autogenerate a secure one):
+Confirm passphrase:
+Type the passphrase once more to verify the sealed file:
+Enter passphrase:
+sealed: /etc/svi/identity.json.age  (7xKX...q9Ff)
+
+$ sudo svi unseal
+Enter passphrase:
+unsealed: 7xKX...q9Ff -> /run/svi/identity.json (RAM only; gone on reboot or svi wipe)
+
+$ sudo svi audit --exclude /mnt/ledger --exclude /mnt/accounts
+RAM  7xKX...q9Ff  /run/svi/identity.json  IDENTITY (the unsealed copy: expected)
+DISK 7xKX...q9Ff  /home/sol/validator-keypair.json  IDENTITY - PLAINTEXT ON DISK
+DISK 3Fh2...Ab1c  /home/sol/vote-account-keypair.json
+-- 3 keypair file(s) found
+-- 1 plaintext copy/copies of the identity 7xKX...q9Ff on disk
+```
+
+## Install
+
+Needs `age`, `openssl` (Ed25519, OpenSSL 1.1.1+) and `python3` (3.8+); on Debian/Ubuntu:
+`apt install age openssl python3`.
+
+```
+git clone https://github.com/SolanaVault/sealed-validator-identity /opt/src/sealed-validator-identity
+sudo /opt/src/sealed-validator-identity/install.sh      # -> /usr/local/sbin/svi, /etc/svi/svi.conf
+sudo nano /etc/svi/svi.conf                              # SVI_PUBKEY, SVI_OWNER
+```
+
+`/etc/svi/svi.conf`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SVI_PUBKEY` | (empty) | your identity pubkey; set it, so svi refuses every other key |
+| `SVI_SEALED` | `/etc/svi/identity.json.age` | the sealed (encrypted) file |
+| `SVI_UNSEALED` | `/run/svi/identity.json` | where the plaintext goes; must be on tmpfs/ramfs |
+| `SVI_OWNER` | `root` | owner of the unsealed file: the user that reads the key |
+
+## Moving an existing validator to svi
+
+1. `sudo svi seal /path/to/identity.json`. **Copy the sealed file off the server** (a laptop, a
+   password manager, cloud storage: it is encrypted). If the server dies, that copy is your key.
+2. `sudo svi unseal`.
+3. Point the validator at `/run/svi/identity.json` instead of the plaintext file (see below).
+4. Restart or switch identity at a safe moment, check it votes, then
+   [remove the plaintext](#removing-the-plaintext).
+5. `sudo svi audit` until it finds no plaintext copy of the identity on disk. Remember backups,
+   other servers and old standbys: audit only sees this machine's files.
+
+### Validator boots on a junk key and switches later (recommended)
+
+If your validator starts on a throwaway identity and you switch it to the staked one with
+`set-identity` (or `ods`, or a failover tool), nothing needs the key at boot. After a reboot:
+
+```
+sudo svi unseal
+agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json              # Agave
+firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json  # Firedancer (fdctl for Frankendancer)
+```
+
+An unplanned reboot then simply leaves the node on its junk key, not voting, until you unseal: the
+same as any restart of such a setup.
+
+### Validator starts on the staked key
+
+Point its identity at the unsealed path (Agave `--identity /run/svi/identity.json` and
+`--authorized-voter`; Firedancer `identity_path` in `[consensus]`) and make the service wait for the
+unseal at boot, with the drop-in in [`contrib/systemd/`](contrib/systemd):
+
+```
+sudo install -D -m 644 contrib/systemd/svi-wait.conf /etc/systemd/system/<your-validator>.service.d/svi-wait.conf
+sudo systemctl daemon-reload
+```
+
+After a reboot the service waits (logging "waiting for the identity to be unsealed") until you run
+`svi unseal`, then starts.
+
+### With on-demand-standby (ods)
+
+ods already keeps the staked key **on the standby** in tmpfs only and shreds it on hand-back. With
+svi the primary does the same: set
+
+```
+PRIMARY_STAKED_KEY=/run/svi/identity.json      # /etc/ods/ods.conf
+```
+
+and keep `SVI_OWNER=root`. `ods doctor` checks the key is present, root 0600 and matches
+`STAKED_PUBKEY`. After a reboot it fails on that check until you `svi unseal`, which is the reminder
+you want.
+
+## Removing the plaintext
+
+`svi seal --remove-plaintext` (or by hand: `shred -u FILE && fstrim -v MOUNTPOINT`) does the best a
+running system can:
+
+1. **shred** overwrites the file and deletes it. On an HDD that is enough.
+2. **fstrim** tells the SSD those blocks are free. SSDs don't overwrite in place: shred's overwrite
+   lands on new flash cells, and the old cells keep the key until the drive erases them. After TRIM
+   the drive returns zeros for those blocks and erases them in the background. This works through
+   Linux software RAID (md) too.
+
+Neither is a forensic guarantee (filesystem journals, snapshots, copy-on-write filesystems and the
+drive's own spare area can keep old data). Only a full drive sanitize is, which means reinstalling.
+Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo.
+
+## How it works
+
+- `seal` checks the keypair, encrypts it with `age -p`, decrypts the result into RAM with the
+  passphrase you type again, and compares it byte for byte before keeping it. It never overwrites a
+  sealed file.
+- `unseal` checks that the target directory is on tmpfs/ramfs and that no disk swap is active,
+  decrypts into a temporary file there, checks it's a valid keypair matching `SVI_PUBKEY`, sets the
+  owner and mode 600, then renames it into place. On any failure the temporary file is shredded.
+- Passphrases are only ever read by age from the terminal, never from arguments or the environment.
+- The sealed file is a plain age file: `age -d identity.json.age > /run/identity.json` opens it
+  without svi.
+- svi is ~200 lines of bash plus a small Python helper (standard library only). The keypair checks
+  derive the public key with `openssl pkey`, fed through a pipe. No home-made cryptography.
+
+## Tests
+
+```
+tests/run.sh       # throwaway keypairs only; no root needed
+```
+
+## License
+
+Apache-2.0. A community tool provided by Rockooor and the Vault.

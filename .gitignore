@@ -1,0 +1,4 @@
+*.age
+*.json
+!/.github/**/*.json
+__pycache__/

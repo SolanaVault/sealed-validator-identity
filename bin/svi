@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# svi - sealed validator identity: keep a Solana validator's identity keypair encrypted on disk and
+# in plaintext only in RAM (tmpfs), from the moment you unseal it until reboot or `svi wipe`.
+#
+#   svi seal KEYPAIR [-o SEALED] [--remove-plaintext]   encrypt KEYPAIR with a passphrase (age)
+#   svi unseal [SEALED]                                  passphrase -> plaintext keypair in RAM
+#   svi wipe                                             shred the RAM copy and verify it is gone
+#   svi status                                           where things are; exit 0 = unsealed and safe
+#   svi wait [--timeout S]                               block until unsealed (for systemd units)
+#   svi audit [--exclude DIR]... [PATH...]               find plaintext keypair files (default: /)
+#
+# Settings: /etc/svi/svi.conf (or SVI_CONF=FILE), see config/svi.conf.example.
+set -euo pipefail
+umask 077
+
+SVI_VERSION=0.1.0
+SELF=$(readlink -f "$0")
+ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
+KEYPY=$ROOT/lib/svi_key.py
+SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
+# shellcheck disable=SC1090
+[ -r "$SVI_CONF" ] && . "$SVI_CONF"
+SVI_SEALED=${SVI_SEALED:-/etc/svi/identity.json.age}
+SVI_UNSEALED=${SVI_UNSEALED:-/run/svi/identity.json}
+SVI_OWNER=${SVI_OWNER:-root}
+SVI_PUBKEY=${SVI_PUBKEY:-}
+
+die(){ echo "svi: $*" >&2; exit 1; }
+warn(){ echo "svi: WARNING: $*" >&2; }
+keypy(){ python3 -I "$KEYPY" "$@"; }
+need(){ local b; for b in "$@"; do command -v "$b" >/dev/null || die "$b is not installed (Debian/Ubuntu: apt install $b)"; done; }
+UDIR=$(dirname "$SVI_UNSEALED")
+
+# Plaintext may only be written to RAM: the directory must be on tmpfs/ramfs and no swap may be
+# active that could page it to disk (zram swap is RAM and allowed). Prints the reason on failure.
+ram_ok(){ local d=$1 t s
+  t=$(findmnt -no FSTYPE --target "$d" 2>/dev/null | head -1)
+  case "$t" in tmpfs|ramfs) ;; *) echo "$d is on '${t:-unknown}', not tmpfs/ramfs"; return 1 ;; esac
+  for s in $(swapon --noheadings --show=NAME 2>/dev/null); do
+    case "$s" in /dev/zram*) ;; *) echo "swap is active on $s: RAM pages could be written to disk (swapoff it, or use zram)"; return 1 ;; esac
+  done; return 0; }
+
+prep_udir(){ local why
+  why=$(ram_ok "$(dirname "$UDIR")") || die "refusing: $why"
+  install -d -m 700 "$UDIR"
+  why=$(ram_ok "$UDIR") || die "refusing: $why"
+  [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$UDIR"; }
+
+shred_f(){ [ -e "$1" ] || return 0; shred -u "$1" 2>/dev/null || rm -f "$1"; [ ! -e "$1" ]; }
+
+check_pub(){ local pk=$1
+  [ -z "$SVI_PUBKEY" ] || [ "$pk" = "$SVI_PUBKEY" ] || return 1; }
+
+cmd_seal(){ local in="" out=$SVI_SEALED rmplain=0 pk vtmp
+  while [ $# -gt 0 ]; do case "$1" in
+    -o) out=${2:?-o needs a path}; shift 2 ;;
+    --remove-plaintext) rmplain=1; shift ;;
+    -*) die "seal: unknown option $1" ;;
+    *) [ -z "$in" ] || die "seal: one keypair at a time"; in=$1; shift ;;
+  esac; done
+  [ -n "$in" ] || die "usage: svi seal KEYPAIR [-o SEALED] [--remove-plaintext]"
+  need age openssl python3 shred
+  [ -f "$in" ] || die "$in: no such file"
+  pk=$(keypy check "$in") || die "$in is not a usable Solana keypair"
+  check_pub "$pk" || die "$in is $pk, but SVI_PUBKEY in $SVI_CONF is $SVI_PUBKEY"
+  [ ! -e "$out" ] || die "$out already exists; svi never overwrites a sealed file - move it away first"
+  install -d -m 700 "$(dirname "$out")"
+  echo "sealing $pk"
+  echo "Choose a strong passphrase: 6+ random words or 20+ random characters. Anyone who copies the"
+  echo "sealed file can try passphrases offline forever. Store the passphrase outside this server."
+  echo "(An empty answer makes age generate one; it is then shown once - write it down.)"
+  age -p -o "$out.tmp" "$in" || { rm -f "$out.tmp"; die "age failed; nothing written"; }
+  # prove the file opens with the passphrase you will type later, before trusting it
+  echo "Type the passphrase once more to verify the sealed file:"
+  prep_udir; vtmp=$UDIR/.verify.$$
+  trap 'shred_f "$vtmp"' EXIT
+  if ! age -d -o "$vtmp" "$out.tmp" || ! cmp -s "$vtmp" "$in"; then
+    shred_f "$vtmp"; rm -f "$out.tmp"; die "verification failed (wrong passphrase?); nothing written"; fi
+  shred_f "$vtmp"; trap - EXIT
+  mv "$out.tmp" "$out"; chmod 600 "$out"
+  echo "sealed: $out  ($pk)"
+  [ -n "$SVI_PUBKEY" ] || echo "next: set SVI_PUBKEY=$pk in $SVI_CONF so svi refuses any other key"
+  echo "next: keep a copy of $out OFF this server (it is useless without the passphrase)"
+  if ((rmplain)); then remove_plain "$in"
+  else
+    echo "next: point your validator at $SVI_UNSEALED, then remove the plaintext:"
+    echo "      shred -u $in && fstrim -v $(findmnt -no TARGET --target "$in" | head -1)"
+  fi; }
+
+# shred, then TRIM the filesystem. SSDs remap writes, so shred's overwrite lands on new flash cells
+# and the old ones keep the key until the drive erases them; TRIM tells the drive (through md RAID
+# too) those blocks are free, so it returns zeros for them and erases them. Best effort, not forensic.
+remove_plain(){ local f=$1 mp
+  mp=$(findmnt -no TARGET --target "$f" | head -1)
+  shred_f "$f" || die "could not remove $f"
+  echo "removed $f (shred)"
+  if command -v fstrim >/dev/null && fstrim "$mp" 2>/dev/null; then
+    echo "trimmed $mp: the SSD now treats the freed blocks as empty and erases them"
+  else
+    warn "could not fstrim $mp (not root, or no TRIM support): old blocks may keep the key until reused"
+  fi
+  echo "Neither step is a forensic guarantee: count the time the plaintext spent on disk as exposure."; }
+
+cmd_unseal(){ local sealed=${1:-$SVI_SEALED} pk tmp
+  need age openssl python3 shred
+  [ -f "$sealed" ] || die "$sealed: no such file (svi seal first)"
+  prep_udir
+  if [ -e "$SVI_UNSEALED" ]; then
+    pk=$(keypy check "$SVI_UNSEALED") || die "$SVI_UNSEALED exists but is not a valid keypair; svi wipe"
+    check_pub "$pk" || die "$SVI_UNSEALED holds $pk, not SVI_PUBKEY $SVI_PUBKEY; svi wipe"
+    echo "already unsealed: $pk -> $SVI_UNSEALED"; return 0; fi
+  tmp=$UDIR/.unseal.$$
+  trap 'shred_f "$tmp"' EXIT
+  age -d -o "$tmp" "$sealed" || die "could not decrypt $sealed (wrong passphrase or damaged file)"
+  pk=$(keypy check "$tmp") || die "$sealed does not contain a usable Solana keypair"
+  check_pub "$pk" || die "$sealed holds $pk, not SVI_PUBKEY $SVI_PUBKEY - refusing"
+  chmod 600 "$tmp"; [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$tmp"
+  mv "$tmp" "$SVI_UNSEALED"; trap - EXIT
+  echo "unsealed: $pk -> $SVI_UNSEALED (RAM only; gone on reboot or svi wipe)"; }
+
+cmd_wipe(){ local f
+  for f in "$SVI_UNSEALED" "$UDIR"/.unseal.* "$UDIR"/.verify.*; do
+    [ -e "$f" ] || continue; shred_f "$f" || die "could not remove $f"; done
+  [ ! -e "$SVI_UNSEALED" ] || die "$SVI_UNSEALED still exists"
+  echo "wiped: no plaintext identity at $SVI_UNSEALED"; }
+
+# exit 0: unsealed, valid, in RAM; 3: not unsealed; 1: something is wrong
+cmd_status(){ local rc=0 pk why
+  echo "svi $SVI_VERSION  config: $SVI_CONF$([ -r "$SVI_CONF" ] || echo ' (not found, defaults)')"
+  echo "expected pubkey: ${SVI_PUBKEY:-(not set)}"
+  if [ -f "$SVI_SEALED" ]; then
+    if head -c 21 "$SVI_SEALED" | grep -q '^age-encryption.org/v1'; then echo "sealed:   $SVI_SEALED (age)"
+    else echo "sealed:   $SVI_SEALED - NOT an age file"; rc=1; fi
+  else echo "sealed:   $SVI_SEALED - missing"; fi
+  if why=$(ram_ok "$(dirname "$UDIR")"); then echo "ram:      $(dirname "$UDIR") is RAM, no disk swap"
+  else echo "ram:      PROBLEM: $why"; rc=1; fi
+  if [ -e "$SVI_UNSEALED" ]; then
+    if pk=$(keypy check "$SVI_UNSEALED" 2>/dev/null) && check_pub "$pk"; then
+      echo "unsealed: $pk at $SVI_UNSEALED ($(stat -c '%U %a' "$SVI_UNSEALED"))"
+    else echo "unsealed: PROBLEM: $SVI_UNSEALED is not the expected keypair"; rc=1; fi
+  else echo "unsealed: no (run: svi unseal)"; [ "$rc" = 0 ] && rc=3; fi
+  return "$rc"; }
+
+cmd_wait(){ local timeout=0 t0 n=0
+  [ "${1:-}" = --timeout ] && timeout=${2:?--timeout needs seconds}
+  t0=$(date +%s)
+  until [ -e "$SVI_UNSEALED" ] && pk=$(keypy check "$SVI_UNSEALED" 2>/dev/null) && check_pub "$pk"; do
+    ((n % 60 == 0)) && echo "svi: waiting for the identity to be unsealed at $SVI_UNSEALED (run: svi unseal)" >&2
+    ((timeout > 0 && $(date +%s) - t0 >= timeout)) && die "timed out after ${timeout}s"
+    sleep 1; n=$((n + 1)); done
+  echo "svi: identity $pk is unsealed"; }
+
+cmd_audit(){ local args=()
+  need python3 openssl
+  [ -n "$SVI_PUBKEY" ] && args+=(--expect "$SVI_PUBKEY" --ram-ok "$SVI_UNSEALED")
+  [ -n "$SVI_PUBKEY" ] || warn "SVI_PUBKEY not set: listing all keypairs, cannot single out the identity"
+  keypy audit "${args[@]}" "$@"; }
+
+case "${1:-}" in
+  seal) shift; cmd_seal "$@" ;;
+  unseal) shift; cmd_unseal "$@" ;;
+  wipe) shift; cmd_wipe ;;
+  status) shift; cmd_status ;;
+  wait) shift; cmd_wait "$@" ;;
+  audit) shift; cmd_audit "$@" ;;
+  version|--version) echo "svi $SVI_VERSION" ;;
+  *) sed -n '2,13p' "$SELF" | sed 's/^# \{0,1\}//'; exit 64 ;;
+esac
