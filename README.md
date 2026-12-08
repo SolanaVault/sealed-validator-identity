@@ -49,31 +49,59 @@ identity key costs that balance, not your stake.
 ## Commands
 
 ```
-svi seal KEYPAIR [-o SEALED] [--remove-plaintext]   encrypt KEYPAIR with a passphrase
-svi unseal [SEALED]                                  passphrase -> plaintext keypair in RAM
-svi wipe                                             shred the RAM copy and verify it is gone
-svi status                                           where things are; exit 0 = unsealed and safe
-svi wait [--timeout S]                               block until unsealed (for systemd units)
-svi audit [--exclude DIR]... [PATH...]               find plaintext keypair files (default: /)
+svi init                                         create the master key (asks for a new passphrase)
+svi seal KEYPAIR [--remove-plaintext]            seal the validator identity (no passphrase needed)
+svi seal --secret NAME FILE [--remove-plaintext] seal another secret, e.g. a provider API token
+svi unseal [NAME...]                             passphrase once -> secrets in RAM (default: all)
+svi run [NAME...] -- COMMAND [ARGS...]           unseal, run COMMAND, wipe again (default: identity)
+svi wipe [NAME...]                               shred RAM copies and verify (default: all)
+svi status                                       what is sealed/unsealed; exit 0 = identity unsealed
+svi wait [NAME] [--timeout S]                    block until NAME (default identity) is unsealed
+svi verify                                       passphrase -> check every sealed file opens
+svi passwd                                       change the passphrase
+svi audit [--exclude DIR]... [PATH...]           find plaintext keypair files (default: /)
 ```
 
-Every command checks that a keypair is a real Solana keypair (its private half produces its public
-half) and, once `SVI_PUBKEY` is set, that it is **your** identity. svi refuses any other key.
+**One passphrase for everything.** `svi init` creates a master key (an age X25519 key) and seals
+it with your passphrase. Every secret is sealed *to the master's public half*, so sealing needs no
+passphrase at all. `svi unseal` asks once, opens the master in RAM, unseals all secrets and shreds
+the master copy again. `svi passwd` changes the passphrase without re-sealing anything.
+
+The validator identity is the secret named `identity`. svi checks that it's a real Solana keypair
+(its private half produces its public half) and, once `SVI_PUBKEY` is set (the first `seal` sets
+it), that it is **your** identity; it refuses any other key. Other secrets (`--secret NAME`) are
+opaque files: provider API tokens, a DoubleZero keypair, anything a tool reads from a file.
 
 ```
-$ sudo svi seal /home/sol/validator-keypair.json
-sealing 7xKX...q9Ff
-Choose a strong passphrase: ...
-Enter passphrase (leave empty to autogenerate a secure one):
-Confirm passphrase:
-Type the passphrase once more to verify the sealed file:
-Enter passphrase:
-sealed: /etc/svi/identity.json.age  (7xKX...q9Ff)
+$ sudo svi init
+$ sudo svi seal /home/sol/validator-keypair.json --remove-plaintext
+$ sudo svi seal --secret cherry-api-token /etc/ods/cherry-api-token --remove-plaintext
 
 $ sudo svi unseal
+passphrase for /etc/svi/master.age:
 Enter passphrase:
-unsealed: 7xKX...q9Ff -> /run/svi/identity.json (RAM only; gone on reboot or svi wipe)
+unsealed: identity -> /run/svi/identity.json  (7xKX...q9Ff)
+unsealed: cherry-api-token -> /run/svi/cherry-api-token
+(RAM only: gone on reboot or svi wipe)
+```
 
+### Only for the length of one command: `svi run`
+
+If a key is only needed for a moment, don't leave it unsealed at all:
+
+```
+sudo svi run -- agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json
+sudo svi run cherry-api-token -- ods failover --yes
+```
+
+`svi run` unseals the named secrets (default: `identity`), runs the command, and wipes them again
+when it ends, also when it fails or is interrupted. The identity path is also in `$SVI_IDENTITY`.
+Secrets that were already unsealed before stay unsealed. After `set-identity` the validator keeps
+the key in its own memory, so the file can go.
+
+### Finding plaintext copies: `svi audit`
+
+```
 $ sudo svi audit --exclude /mnt/ledger --exclude /mnt/accounts
 RAM  7xKX...q9Ff  /run/svi/identity.json  IDENTITY (the unsealed copy: expected)
 DISK 7xKX...q9Ff  /home/sol/validator-keypair.json  IDENTITY - PLAINTEXT ON DISK
@@ -90,22 +118,24 @@ Needs `age`, `openssl` (Ed25519, OpenSSL 1.1.1+) and `python3` (3.8+); on Debian
 ```
 git clone https://github.com/SolanaVault/sealed-validator-identity /opt/src/sealed-validator-identity
 sudo /opt/src/sealed-validator-identity/install.sh      # -> /usr/local/sbin/svi, /etc/svi/svi.conf
-sudo nano /etc/svi/svi.conf                              # SVI_PUBKEY, SVI_OWNER
+sudo svi init                                            # choose the passphrase
 ```
 
 `/etc/svi/svi.conf`:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SVI_PUBKEY` | (empty) | your identity pubkey; set it, so svi refuses every other key |
-| `SVI_SEALED` | `/etc/svi/identity.json.age` | the sealed (encrypted) file |
-| `SVI_UNSEALED` | `/run/svi/identity.json` | where the plaintext goes; must be on tmpfs/ramfs |
-| `SVI_OWNER` | `root` | owner of the unsealed file: the user that reads the key |
+| `SVI_RECIPIENT` | (written by `svi init`) | the master key's public half; sealing encrypts to it |
+| `SVI_PUBKEY` | (written by the first `svi seal`) | your identity pubkey; svi refuses every other key |
+| `SVI_DIR` | `/etc/svi` | sealed files and `master.age` (on disk) |
+| `SVI_RUN` | `/run/svi` | unsealed files; must be on tmpfs/ramfs |
+| `SVI_OWNER` | `root` | owner of the unsealed files: the user that reads them |
 
 ## Moving an existing validator to svi
 
-1. `sudo svi seal /path/to/identity.json`. **Copy the sealed file off the server** (a laptop, a
-   password manager, cloud storage: it is encrypted). If the server dies, that copy is your key.
+1. `sudo svi init`, then `sudo svi seal /path/to/identity.json`. **Copy `/etc/svi` off the server**
+   (a laptop, a password manager, cloud storage: it is encrypted). If the server dies, that copy
+   plus your passphrase is your key.
 2. `sudo svi unseal`.
 3. Point the validator at `/run/svi/identity.json` instead of the plaintext file (see below).
 4. Restart or switch identity at a safe moment, check it votes, then
@@ -119,10 +149,11 @@ If your validator starts on a throwaway identity and you switch it to the staked
 `set-identity` (or `ods`, or a failover tool), nothing needs the key at boot. After a reboot:
 
 ```
-sudo svi unseal
-agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json              # Agave
-firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json  # Firedancer (fdctl for Frankendancer)
+sudo svi run -- agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json              # Agave
+sudo svi run -- firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json  # Firedancer (fdctl for Frankendancer)
 ```
+
+(or `svi unseal` first and keep it unsealed, if other tools on the server need the key too).
 
 An unplanned reboot then simply leaves the node on its junk key, not voting, until you unseal: the
 same as any restart of such a setup.
@@ -143,16 +174,9 @@ After a reboot the service waits (logging "waiting for the identity to be unseal
 
 ### With on-demand-standby (ods)
 
-ods already keeps the staked key **on the standby** in tmpfs only and shreds it on hand-back. With
-svi the primary does the same: set
-
-```
-PRIMARY_STAKED_KEY=/run/svi/identity.json      # /etc/ods/ods.conf
-```
-
-and keep `SVI_OWNER=root`. `ods doctor` checks the key is present, root 0600 and matches
-`STAKED_PUBKEY`. After a reboot it fails on that check until you `svi unseal`, which is the reminder
-you want.
+ods requires svi. ods already keeps the staked key **on the standby** in tmpfs only and shreds it on
+hand-back; with svi the primary does the same, and so do the provider API tokens: they are unsealed
+only for a maintenance window. See the ods README.
 
 ## Removing the plaintext
 
@@ -171,16 +195,19 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
 
 ## How it works
 
-- `seal` checks the keypair, encrypts it with `age -p`, decrypts the result into RAM with the
-  passphrase you type again, and compares it byte for byte before keeping it. It never overwrites a
-  sealed file.
+- `init` generates an age X25519 key in RAM, seals it with `age -p` (scrypt) to `master.age`, has
+  you type the passphrase again and checks it opens, then shreds the RAM copy.
+- `seal` encrypts to the master's public half (`age -r`): no passphrase, nothing secret needed.
+  With `--remove-plaintext` it first opens the result with the passphrase and compares it byte for
+  byte, and only then destroys the input. It never overwrites a sealed file.
 - `unseal` checks that the target directory is on tmpfs/ramfs and that no disk swap is active,
-  decrypts into a temporary file there, checks it's a valid keypair matching `SVI_PUBKEY`, sets the
-  owner and mode 600, then renames it into place. On any failure the temporary file is shredded.
+  opens the master into RAM, decrypts each secret into a temporary file there, checks the identity
+  is a valid keypair matching `SVI_PUBKEY`, sets owner and mode 600, renames it into place, and
+  shreds the master copy. On any failure temporary files are shredded.
 - Passphrases are only ever read by age from the terminal, never from arguments or the environment.
-- The sealed file is a plain age file: `age -d identity.json.age > /run/identity.json` opens it
-  without svi.
-- svi is ~200 lines of bash plus a small Python helper (standard library only). The keypair checks
+- Sealed files are plain age files: `age -d -i master.age identity.json.age` opens one without svi
+  (age asks for the passphrase of `master.age`).
+- svi is ~300 lines of bash plus a small Python helper (standard library only). The keypair checks
   derive the public key with `openssl pkey`, fed through a pipe. No home-made cryptography.
 
 ## Tests

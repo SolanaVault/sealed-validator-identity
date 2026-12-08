@@ -30,11 +30,12 @@ def main():
         sys.stdout.buffer.write(chunk)
         sys.stdout.flush()
         buf += chunk
-        if b"passphrase" in buf.lower() and buf.rstrip().endswith(b":"):
+        if (b"Enter passphrase" in buf or b"Confirm passphrase" in buf) and buf.rstrip().endswith(b":"):
             os.write(fd, (answers[min(i, len(answers) - 1)] + "\n").encode())
             i += 1
             buf = b""
     _, status = os.waitpid(pid, 0)
+    sys.stderr.write(f"[pty answered {i}]\n")
     sys.exit(os.waitstatus_to_exitcode(status))
 
 

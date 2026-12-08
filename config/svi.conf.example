@@ -1,14 +1,17 @@
 # /etc/svi/svi.conf - settings for svi (sealed-validator-identity). Sourced by bash.
 
-# Your validator identity pubkey. Set it: svi then refuses to seal, unseal or wait for any other key.
+# Written by `svi init`: the public half of the master key. Sealing encrypts to it.
+SVI_RECIPIENT=
+
+# Written by the first `svi seal KEYPAIR`: your validator identity pubkey. svi then refuses any other.
 SVI_PUBKEY=
 
-# The sealed (encrypted) keypair. Keep a copy of this file off the server too.
-SVI_SEALED=/etc/svi/identity.json.age
+# Sealed files and master.age (disk). Keep a copy of this directory off the server.
+SVI_DIR=/etc/svi
 
-# Where the plaintext keypair is written on unseal. Must be on tmpfs/ramfs (/run is, on systemd).
-SVI_UNSEALED=/run/svi/identity.json
+# Unsealed files. Must be on tmpfs/ramfs (/run is, on systemd).
+SVI_RUN=/run/svi
 
-# Owner of the unsealed file: the user that reads the key (root for ods and most Firedancer setups,
-# the validator user, e.g. sol, for Agave started on the staked key).
+# Owner of the unsealed files: root for ods and most Firedancer setups, the validator user
+# (e.g. sol) for Agave started on the staked key.
 SVI_OWNER=root

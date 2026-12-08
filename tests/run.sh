@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# svi test suite: throwaway keypairs only, everything under a temporary directory.
+# svi test suite: throwaway keypairs and secrets only, everything under temporary directories.
 #   tests/run.sh          (no root needed; needs age, openssl, python3 and a tmpfs at /dev/shm)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -14,29 +14,31 @@ ok(){ echo "ok   - $1"; PASS=$((PASS + 1)); }
 nok(){ echo "FAIL - $1"; FAIL=$((FAIL + 1)); }
 t(){ local name=$1; shift; if "$@" >"$DISK/out" 2>&1; then ok "$name"; else nok "$name"; sed 's/^/     /' "$DISK/out"; fi; }
 tf(){ local name=$1; shift; if "$@" >"$DISK/out" 2>&1; then nok "$name (unexpectedly succeeded)"; sed 's/^/     /' "$DISK/out"; else ok "$name"; fi; }
+# check the output of the previous t/tf without running anything
+saw(){ if grep -q -- "$2" "$DISK/out"; then ok "$1"; else nok "$1"; sed 's/^/     /' "$DISK/out"; fi; }
 
-# a fresh Ed25519 keypair in Solana CLI format, plus its pubkey (via svi's own helper)
+# a fresh Ed25519 keypair in Solana CLI format
 mkkey(){ python3 -I - "$1" <<'EOF'
 import json, subprocess, sys
 der = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER"], capture_output=True, check=True).stdout
-seed = der[-32:]
 pub = subprocess.run(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=der, capture_output=True, check=True).stdout[-32:]
-open(sys.argv[1], "w").write(json.dumps(list(seed + pub)))
+open(sys.argv[1], "w").write(json.dumps(list(der[-32:] + pub)))
 EOF
 }
 pub(){ python3 -I "$HERE/../lib/svi_key.py" check "$1"; }
+pty(){ local pass=$1; shift; python3 "$PTY" "$pass" -- "$@"; }
 
 KEY=$DISK/identity.json; mkkey "$KEY"; PK=$(pub "$KEY")
 OTHER=$DISK/other.json; mkkey "$OTHER"
+TOKEN=$DISK/cherry-api-token; echo "tok-$RANDOM-$RANDOM-test" >"$TOKEN"
 cat >"$DISK/svi.conf" <<EOF
-SVI_SEALED=$DISK/sealed/identity.json.age
-SVI_UNSEALED=$RAM/svi/identity.json
+SVI_DIR=$DISK/sealed
+SVI_RUN=$RAM/svi
 SVI_OWNER=$(id -un)
-SVI_PUBKEY=$PK
 EOF
 export SVI_CONF=$DISK/svi.conf
-SEALED=$DISK/sealed/identity.json.age U=$RAM/svi/identity.json
-P='correct horse battery staple ninja'
+U=$RAM/svi/identity.json UT=$RAM/svi/cherry-api-token
+P='correct horse battery staple ninja' P2='second passphrase for the change test'
 
 # --- key helper
 t  "helper: valid keypair -> pubkey" test "$(pub "$KEY")" = "$PK"
@@ -47,51 +49,90 @@ tf "helper: private/public mismatch is rejected" pub "$DISK/bad.json"
 echo '{"not": "a key"}' >"$DISK/junk.json"
 tf "helper: non-keypair is rejected" pub "$DISK/junk.json"
 
-# --- seal
-tf "seal: refuses a damaged keypair" python3 "$PTY" "$P" -- "$SVI" seal "$DISK/bad.json"
-tf "seal: refuses a key that is not SVI_PUBKEY" python3 "$PTY" "$P" -- "$SVI" seal "$OTHER"
-tf "seal: a wrong verification passphrase writes nothing" python3 "$PTY" "$P,$P,wrong" -- "$SVI" seal "$KEY"
-t  "  ... and no sealed or temp file is left" test ! -e "$SEALED" -a ! -e "$SEALED.tmp"
-t  "seal: valid key" python3 "$PTY" "$P" -- "$SVI" seal "$KEY"
-t  "  ... sealed file is age, mode 600" sh -c "head -c 21 '$SEALED' | grep -q age-encryption.org/v1 && [ \$(stat -c %a '$SEALED') = 600 ]"
-t  "  ... sealed file does not contain the key bytes" sh -c "! grep -qF \"\$(head -c 40 '$KEY')\" '$SEALED'"
-t  "  ... the plaintext is kept without --remove-plaintext" test -e "$KEY"
-tf "seal: never overwrites an existing sealed file" python3 "$PTY" "$P" -- "$SVI" seal "$KEY"
+# --- init
+tf "seal: refuses before init" "$SVI" seal "$KEY"
+tf "init: wrong verification passphrase writes nothing" pty "$P,$P,wrong" "$SVI" init
+t  "  ... no master left" test ! -e "$DISK/sealed/master.age" -a ! -e "$DISK/sealed/master.age.tmp"
+t  "init: creates the master key" pty "$P" "$SVI" init
+t  "  ... recipient written to the config" grep -q '^SVI_RECIPIENT=age1' "$SVI_CONF"
+t  "  ... master is age, mode 600" sh -c "head -c 21 '$DISK/sealed/master.age' | grep -q age-encryption.org/v1 && [ \$(stat -c %a '$DISK/sealed/master.age') = 600 ]"
+t  "  ... no plaintext master left in RAM" sh -c "! ls -A '$RAM/svi' | grep -q ."
+tf "init: refuses a second time" pty "$P" "$SVI" init
+
+# --- seal (no passphrase: public recipient only)
+tf "seal: refuses a damaged keypair" "$SVI" seal "$DISK/bad.json"
+t  "seal: identity, without any passphrase prompt" sh -c "'$SVI' seal '$KEY' </dev/null"
+t  "  ... SVI_PUBKEY written to the config" grep -q "^SVI_PUBKEY=$PK\$" "$SVI_CONF"
+t  "  ... sealed file does not contain the key bytes" sh -c "! grep -qF \"\$(head -c 40 '$KEY')\" '$DISK/sealed/identity.json.age'"
+t  "  ... plaintext kept without --remove-plaintext" test -e "$KEY"
+tf "seal: never overwrites a sealed file" "$SVI" seal "$KEY"
+tf "seal: refuses a keypair that is not SVI_PUBKEY" "$SVI" seal "$OTHER"
+t  "seal --secret: a provider token" "$SVI" seal --secret cherry-api-token "$TOKEN"
+tf "seal --secret: rejects a bad name" "$SVI" seal --secret "../x" "$TOKEN"
 
 # --- unseal / status / wipe
 "$SVI" status >/dev/null 2>&1; rc=$?
-t  "status: exit 3 while sealed only" test "$rc" = 3
-tf "unseal: wrong passphrase fails" python3 "$PTY" "wrong passphrase" -- "$SVI" unseal
-t  "  ... and leaves nothing in RAM" sh -c "[ -z \"\$(ls -A '$RAM/svi')\" ]"
-t  "unseal: right passphrase" python3 "$PTY" "$P" -- "$SVI" unseal
-t  "  ... RAM copy is the identity, mode 600" sh -c "[ \"\$(python3 -I '$HERE/../lib/svi_key.py' check '$U')\" = '$PK' ] && [ \$(stat -c %a '$U') = 600 ]"
+t  "status: exit 3 while sealed" test "$rc" = 3
+tf "unseal: wrong passphrase fails" pty "wrong passphrase" "$SVI" unseal
+t  "  ... and leaves nothing in RAM" sh -c "! ls -A '$RAM/svi' | grep -q ."
+t  "unseal: everything with ONE passphrase" pty "$P" "$SVI" unseal
+saw "  ... asked exactly once" "\[pty answered 1\]"
+t  "  ... identity in RAM, mode 600" sh -c "[ \"\$(python3 -I '$HERE/../lib/svi_key.py' check '$U')\" = '$PK' ] && [ \$(stat -c %a '$U') = 600 ]"
+t  "  ... token in RAM, identical" cmp -s "$TOKEN" "$UT"
+t  "  ... master key shredded from RAM" sh -c "! ls -A '$RAM/svi' | grep -q '^\.master'"
 t  "status: exit 0 when unsealed" "$SVI" status
 t  "unseal: second run is a no-op (no prompt)" sh -c "'$SVI' unseal </dev/null | grep -q 'already unsealed'"
 t  "wait: returns at once when unsealed" "$SVI" wait --timeout 5
-t  "wipe: removes the RAM copy" "$SVI" wipe
-t  "  ... gone" test ! -e "$U"
+t  "wait NAME: returns at once" "$SVI" wait cherry-api-token --timeout 5
+t  "wipe NAME: only that one" sh -c "'$SVI' wipe cherry-api-token && [ ! -e '$UT' ] && [ -e '$U' ]"
+t  "wipe: everything" sh -c "'$SVI' wipe && [ ! -e '$U' ]"
 tf "wait: times out when sealed" "$SVI" wait --timeout 2
+
+# --- run (unseal for one command)
+# shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+t  "run: command sees the identity" pty "$P" "$SVI" run -- sh -c 'test -s "$SVI_IDENTITY" && echo SAW-$(head -c 1 "$SVI_IDENTITY")'
+saw "  ... it was there" "SAW-\["
+t  "  ... wiped afterwards" test ! -e "$U"
+tf "run: passes the command's failure on" pty "$P" "$SVI" run -- false
+t  "  ... and still wipes" test ! -e "$U"
+t  "run NAME: token for one command" pty "$P" "$SVI" run cherry-api-token -- cat "$UT"
+t  "  ... token wiped, identity never unsealed" test ! -e "$UT" -a ! -e "$U"
+pty "$P" "$SVI" unseal identity >/dev/null 2>&1
+t  "run: leaves an already-unsealed identity alone" sh -c "'$SVI' run -- true </dev/null && [ -e '$U' ]"
+"$SVI" wipe >/dev/null
+
+# --- verify / passwd
+t  "verify: all sealed files open" pty "$P" "$SVI" verify
+t  "passwd: change the passphrase" pty "$P,$P2,$P2,$P2" "$SVI" passwd
+tf "  ... old passphrase no longer opens" pty "$P" "$SVI" unseal
+t  "  ... new one does" pty "$P2" "$SVI" unseal
+"$SVI" wipe >/dev/null
 
 # --- refusals
 sed -i "s|^SVI_PUBKEY=.*|SVI_PUBKEY=$(pub "$OTHER")|" "$SVI_CONF"
-tf "unseal: refuses when the sealed key is not SVI_PUBKEY" python3 "$PTY" "$P" -- "$SVI" unseal
-t  "  ... and leaves nothing in RAM" sh -c "[ -z \"\$(ls -A '$RAM/svi')\" ]"
+tf "unseal: refuses when the sealed key is not SVI_PUBKEY" pty "$P2" "$SVI" unseal identity
+t  "  ... and leaves nothing in RAM" sh -c "! ls -A '$RAM/svi' | grep -q ."
 sed -i "s|^SVI_PUBKEY=.*|SVI_PUBKEY=$PK|" "$SVI_CONF"
-sed -i "s|^SVI_UNSEALED=.*|SVI_UNSEALED=$DISK/plain/identity.json|" "$SVI_CONF"
-tf "unseal: refuses to write plaintext to a disk directory" python3 "$PTY" "$P" -- "$SVI" unseal
+sed -i "s|^SVI_RUN=.*|SVI_RUN=$DISK/plain|" "$SVI_CONF"
+tf "unseal: refuses to write plaintext to a disk directory" pty "$P2" "$SVI" unseal
 t  "  ... nothing written there" test ! -e "$DISK/plain"
-sed -i "s|^SVI_UNSEALED=.*|SVI_UNSEALED=$U|" "$SVI_CONF"
+sed -i "s|^SVI_RUN=.*|SVI_RUN=$RAM/svi|" "$SVI_CONF"
+
+# --- remove-plaintext (verifies with the passphrase before destroying anything)
+mv "$DISK/sealed/cherry-api-token.age" "$DISK/token.age.bak"
+tf "seal --remove-plaintext: wrong passphrase keeps the plaintext" pty "wrong" "$SVI" seal --secret cherry-api-token "$TOKEN" --remove-plaintext
+t  "  ... plaintext still there, nothing sealed" test -e "$TOKEN" -a ! -e "$DISK/sealed/cherry-api-token.age"
+t  "seal --remove-plaintext: right passphrase" pty "$P2" "$SVI" seal --secret cherry-api-token "$TOKEN" --remove-plaintext
+t  "  ... plaintext gone, sealed file there" test ! -e "$TOKEN" -a -s "$DISK/sealed/cherry-api-token.age"
 
 # --- audit
-python3 "$PTY" "$P" -- "$SVI" unseal >/dev/null
+pty "$P2" "$SVI" unseal identity >/dev/null 2>&1
 tf "audit: flags the plaintext identity on disk" "$SVI" audit "$DISK" "$RAM"
 cp "$DISK/out" "$DISK/audit.out"
-has(){ grep -q "$1" "$DISK/audit.out"; }
-t "  ... names it" has "PLAINTEXT ON DISK"
-t "  ... and accepts the RAM copy" has "unsealed copy: expected"
+t  "  ... names it" grep -q "PLAINTEXT ON DISK" "$DISK/audit.out"
+t  "  ... and accepts the RAM copy" grep -q "unsealed copy: expected" "$DISK/audit.out"
 rm -f "$KEY" "$DISK/bad.json"
 t  "audit: clean once the plaintext is gone" "$SVI" audit "$DISK" "$RAM"
-t  "seal --remove-plaintext: removes the input" sh -c "mkdir '$DISK/s2' && cp '$U' '$DISK/s2/k.json' && python3 '$PTY' '$P' -- '$SVI' seal '$DISK/s2/k.json' -o '$DISK/s2/k.age' --remove-plaintext && [ ! -e '$DISK/s2/k.json' ] && [ -s '$DISK/s2/k.age' ]"
 "$SVI" wipe >/dev/null
 
 echo "-- $PASS passed, $FAIL failed"
