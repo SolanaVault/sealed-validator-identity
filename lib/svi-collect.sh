@@ -30,6 +30,9 @@ for h in /home/*; do
 done
 TREES+=("$@")
 
+# Files vkt guards against reading (its password hash): listed with owner and mode, not opened
+# (opening it would raise a vkt alarm on every check).
+NOREAD='^/etc/vkt/passphrase$'
 # Files that change by themselves and run nothing (shell history, caches, editor state).
 SKIP='(/\.git/|/\.cache/|/__pycache__/|_history$|/\.lesshst$|/\.viminfo$|/\.wget-hsts$|/\.ssh/known_hosts|^/etc/adjtime$|^/root/\.config/)'
 
@@ -73,7 +76,7 @@ add "${links[@]}"
   find "${TREES[@]}" \( -type f -o -type d -o -type l \) -printf '%y %m %U:%G %p\t%l\n' 2>/dev/null \
     | awk -F'\t' '{ if (substr($1, 1, 1) == "l") print "M " $1 " -> " $2; else print "M " $1 }' \
     | grep -vE "$SKIP"
-  find "${TREES[@]}" -type f -print0 2>/dev/null | grep -zvE "$SKIP" \
+  find "${TREES[@]}" -type f -print0 2>/dev/null | grep -zvE "$SKIP" | grep -zvE "$NOREAD" \
     | xargs -0 -r -P"$(nproc)" -n 256 sha256sum 2>/dev/null | sed 's/^\\\?\([0-9a-f]\{64\}\)  /H \1 /'
 
   # raw bytes outside any filesystem: where firmware looks for something to boot
