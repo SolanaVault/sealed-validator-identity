@@ -116,8 +116,9 @@ DISK 3Fh2...Ab1c  /home/sol/vote-account-keypair.json
 ## Status
 
 Young software: use it, but watch the first runs. Tested in production on Firedancer (Ubuntu 26.04),
-including failover and failback with on-demand-standby. The Agave commands below follow Agave's
-documentation but have not been run with svi yet: please report how it goes.
+including failover and failback with on-demand-standby, and on Ubuntu 24.04 (age 1.1.1). The Agave
+commands below follow Agave's documentation but have not been run against a live Agave validator
+yet: please report how it goes.
 
 ## Install
 
@@ -125,7 +126,7 @@ Needs `age`, `openssl` (Ed25519, OpenSSL 1.1.1+) and `python3` (3.8+); on Debian
 `apt install age openssl python3`.
 
 ```
-git clone https://github.com/SolanaVault/sealed-validator-identity /opt/src/sealed-validator-identity
+sudo git clone https://github.com/SolanaVault/sealed-validator-identity /opt/src/sealed-validator-identity
 sudo /opt/src/sealed-validator-identity/install.sh      # -> /usr/local/sbin/svi, /etc/svi/svi.conf
 sudo svi init                                            # choose the passphrase
 ```
