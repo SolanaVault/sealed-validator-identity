@@ -45,10 +45,6 @@ Be clear about this before relying on it:
   [Removing the plaintext](#removing-the-plaintext)). svi stops future exposure; it can't undo past
   exposure. `svi audit` finds the copies that are still visible as files.
 
-Keep the withdraw authority of your vote account and stake **off the server** in any case (a
-hardware wallet), and keep only a few days of vote fees in the identity account. Then a stolen
-identity key costs that balance, not your stake.
-
 ## Commands
 
 ```
