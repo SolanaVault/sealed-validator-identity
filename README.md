@@ -188,6 +188,22 @@ ods requires svi. ods already keeps the staked key **on the standby** in tmpfs o
 hand-back; with svi the primary does the same, and so do the provider API tokens: they are unsealed
 only for a maintenance window. See the ods README.
 
+### Other keys on the server: DoubleZero
+
+The DoubleZero CLI keypair (`~/.config/doublezero/id.json` of the user running `doublezero`) is a
+key like any other. `doublezerod` doesn't read it: the tunnels keep running without it. Only CLI
+commands that sign (connect, access pass, ...) need it:
+
+```
+sudo svi seal --secret doublezero-id /root/.config/doublezero/id.json
+sudo svi run doublezero-id -- doublezero address --keypair /run/svi/doublezero-id   # check: your DZ pubkey
+sudo shred -u /root/.config/doublezero/id.json && sudo fstrim -v /
+sudo ln -s /run/svi/doublezero-id /root/.config/doublezero/id.json                   # default path -> RAM copy
+```
+
+From then on: `sudo svi run doublezero-id -- doublezero <command>`. Tested with DoubleZero 0.43
+(IBRL and multicast tunnels unaffected).
+
 ## Removing the plaintext
 
 `svi seal --remove-plaintext` (or by hand: `shred -u FILE && fstrim -v MOUNTPOINT`) does the best a
