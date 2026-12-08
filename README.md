@@ -239,8 +239,12 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
 - Passphrases are only ever read by age from the terminal, never from arguments or the environment.
 - Sealed files are plain age files: `age -d -i master.age identity.json.age` opens one without svi
   (age asks for the passphrase of `master.age`).
-- svi is ~300 lines of bash plus a small Python helper (standard library only). The keypair checks
-  derive the public key with `openssl pkey`, fed through a pipe. No home-made cryptography.
+- svi is ~350 lines of bash plus a small Python helper (standard library only) for `svi audit`.
+  The keypair checks derive the public key with `openssl pkey`, fed through a pipe. No home-made
+  cryptography.
+- An unsealed key is only ever opened by svi's own process (bash), by `age` (which writes it) and
+  by `shred`/`cmp` (which remove and verify it). Python never reads it: Python loads loose source
+  files that a guard like vkt can't verify, so it stays out of the key path.
 
 ## Tests
 

@@ -21,7 +21,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.2.1
+SVI_VERSION=0.2.2
 SELF=$(readlink -f "$0")
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 KEYPY=$ROOT/lib/svi_key.py
@@ -48,7 +48,43 @@ MASTER=$SVI_DIR/master.age
 
 die(){ echo "svi: $*" >&2; exit 1; }
 warn(){ echo "svi: WARNING: $*" >&2; }
-keypy(){ python3 -I "$KEYPY" "$@"; }
+keypy(){ python3 -I "$KEYPY" "$@"; }   # audit only: python never reads an unsealed key
+
+# Solana keypair check in bash + openssl, so the unsealed key is only ever opened by svi itself
+# (a guard like vkt then has a small, fixed set of programs to trust). Prints the pubkey; exit 2:
+# not a keypair (JSON array of 64 numbers 0..255), 3: private and public halves do not match.
+# The seed reaches openssl on a pipe (printf is a builtin: no command line, no temp file).
+B58=123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
+b58(){ local -a d=() ; local b c j z=0 lead=1 out=""
+  for b in "$@"; do
+    if ((lead && b == 0)); then z=$((z + 1)); continue; fi
+    lead=0; c=$b
+    for ((j = 0; j < ${#d[@]}; j++)); do c=$((c + d[j] * 256)); d[j]=$((c % 58)); c=$((c / 58)); done
+    while ((c)); do d+=($((c % 58))); c=$((c / 58)); done
+  done
+  for ((j = 0; j < z; j++)); do out+=1; done
+  for ((j = ${#d[@]} - 1; j >= 0; j--)); do out+=${B58:d[j]:1}; done
+  echo "$out"; }
+key_check(){ local f=$1 data sz v i esc="" spki got
+  local -a n p
+  [ -f "$f" ] || { echo "svi: $f: no such file" >&2; return 2; }
+  sz=$(stat -c %s "$f"); ((sz >= 129 && sz <= 2048)) || { echo "svi: $f: not a Solana keypair file" >&2; return 2; }
+  IFS= read -r -d '' data < "$f" || true
+  data=${data//[[:space:]]/}
+  [[ $data =~ ^\[([0-9]+,){63}[0-9]+\]$ ]] || { echo "svi: $f: not a Solana keypair file (expected a JSON array of 64 numbers)" >&2; return 2; }
+  data=${data:1:${#data}-2}; n=(${data//,/ }); data=""   # digits only: no globbing, no temp file
+  ((${#n[@]} == 64)) || return 2
+  for v in "${n[@]}"; do [[ $v =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((v <= 255)) || { echo "svi: $f: not a Solana keypair file" >&2; return 2; }; done
+  for ((i = 0; i < 32; i++)); do printf -v esc '%s\\x%02x' "$esc" "${n[i]}"; done
+  # PKCS#8 wrapper of a raw Ed25519 seed (RFC 8410) -> openssl answers with the SPKI public key
+  read -r -a p < <(printf "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20$esc" |
+                   openssl pkey -inform DER -pubout -outform DER 2>/dev/null | od -An -v -tu1 | tr '\n' ' ')
+  esc=""
+  spki="48 42 48 5 6 3 43 101 112 3 33 0"
+  ((${#p[@]} == 44)) && [ "${p[*]:0:12}" = "$spki" ] || { echo "svi: openssl could not derive an Ed25519 public key" >&2; return 1; }
+  got="${p[*]:12:32}"
+  [ "$got" = "${n[*]:32:32}" ] || { echo "svi: $f: private and public halves do not match - damaged or edited keypair" >&2; return 3; }
+  b58 "${p[@]:12:32}"; }
 need(){ local b; for b in "$@"; do command -v "$b" >/dev/null || die "$b is not installed (Debian/Ubuntu: apt install $b)"; done; }
 valid_name(){ [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "bad secret name '$1' (a-z 0-9 . _ -)"; }
 # name -> sealed path / unsealed path. "identity" is the validator keypair and gets keypair checks.
@@ -123,7 +159,7 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
   case "$(readlink -f "$in")/" in "$(readlink -f "$SVI_RUN")"/*) die "$in is an unsealed copy: it is sealed already" ;; esac
   [ -s "$in" ] || die "$in is empty"
   if [ "$name" = identity ]; then
-    pk=$(keypy check "$in") || die "$in is not a usable Solana keypair"
+    pk=$(key_check "$in") || die "$in is not a usable Solana keypair"
     check_pub "$pk" || die "$in is $pk, but SVI_PUBKEY in $SVI_CONF is $SVI_PUBKEY"
     [ -n "$SVI_PUBKEY" ] || { set_conf SVI_PUBKEY "$pk"; SVI_PUBKEY=$pk; echo "SVI_PUBKEY=$pk written to $SVI_CONF"; }
   fi
@@ -159,7 +195,7 @@ unseal_one(){ local name=$1 src dst pk
   TMPF=$SVI_RUN/.unseal.$$
   age -d -i "$MKEY" -o "$TMPF" "$src" || die "could not decrypt $src"
   if [ "$name" = identity ]; then
-    pk=$(keypy check "$TMPF") || die "$src does not contain a usable Solana keypair"
+    pk=$(key_check "$TMPF") || die "$src does not contain a usable Solana keypair"
     check_pub "$pk" || die "$src holds $pk, not SVI_PUBKEY $SVI_PUBKEY - refusing"; fi
   chmod 600 "$TMPF"; [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$TMPF"
   mv "$TMPF" "$dst"; TMPF=""
@@ -194,14 +230,14 @@ cmd_status(){ local rc=0 pk why n f
     else printf '  %-24s sealed\n' "$n"; fi; done
   f=$(plain_of identity)
   if [ -e "$f" ]; then
-    if pk=$(keypy check "$f" 2>/dev/null) && check_pub "$pk"; then :; else echo "PROBLEM: $f is not the expected keypair"; rc=1; fi
+    if pk=$(key_check "$f" 2>/dev/null) && check_pub "$pk"; then :; else echo "PROBLEM: $f is not the expected keypair"; rc=1; fi
   else [ "$rc" = 0 ] && rc=3; fi
   return "$rc"; }
 
 cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk=""
   while [ $# -gt 0 ]; do case "$1" in --timeout) timeout=${2:?}; shift 2 ;; *) name=$1; valid_name "$name"; shift ;; esac; done
   f=$(plain_of "$name"); t0=$(date +%s)
-  until [ -e "$f" ] && { [ "$name" != identity ] || { pk=$(keypy check "$f" 2>/dev/null) && check_pub "$pk"; }; }; do
+  until [ -e "$f" ] && { [ "$name" != identity ] || { pk=$(key_check "$f" 2>/dev/null) && check_pub "$pk"; }; }; do
     ((n % 60 == 0)) && echo "svi: waiting for '$name' to be unsealed at $f (run: svi unseal)" >&2
     ((timeout > 0 && $(date +%s) - t0 >= timeout)) && die "timed out after ${timeout}s"
     sleep 1; n=$((n + 1)); done
@@ -231,7 +267,7 @@ cmd_verify(){ local n src
   for n in $(sealed_names); do src=$(sealed_of "$n")
     if [ "$n" = identity ]; then
       TMPF=$SVI_RUN/.verify.$$; age -d -i "$MKEY" -o "$TMPF" "$src" || die "$n: does not open"
-      keypy check "$TMPF" >/dev/null || die "$n: not a usable keypair"; shred_f "$TMPF"
+      key_check "$TMPF" >/dev/null || die "$n: not a usable keypair"; shred_f "$TMPF"
     else age -d -i "$MKEY" "$src" >/dev/null || die "$n: does not open"; fi
     echo "ok: $n"; done; }
 
@@ -245,10 +281,16 @@ cmd_passwd(){ local chk
   shred_f "$chk"; mv "$MASTER.new" "$MASTER"
   echo "passphrase changed. Replace your off-server copy of $MASTER too (the old copy opens with the old passphrase)."; }
 
-cmd_audit(){ local args=()
+# the python scanner skips svi's own RAM directory (python never reads an unsealed key); svi
+# reports its unsealed identity itself
+cmd_audit(){ local args=(--exclude "$SVI_RUN") f pk
   need python3 openssl
   [ -n "$SVI_PUBKEY" ] && args+=(--expect "$SVI_PUBKEY" --ram-ok "$(plain_of identity)")
   [ -n "$SVI_PUBKEY" ] || warn "SVI_PUBKEY not set: listing all keypairs, cannot single out the identity"
+  f=$(plain_of identity)
+  if [ -e "$f" ] && pk=$(key_check "$f" 2>/dev/null); then
+    if check_pub "$pk"; then printf 'RAM  %-44s %s  IDENTITY (the unsealed copy: expected)\n' "$pk" "$f"
+    else printf 'RAM  %-44s %s  NOT SVI_PUBKEY\n' "$pk" "$f"; fi; fi
   keypy audit "${args[@]}" "$@"; }
 
 case "${1:-}" in
@@ -263,7 +305,7 @@ case "${1:-}" in
   passwd) shift; cmd_passwd ;;
   audit) shift; cmd_audit "$@" ;;
   pubkey) f=$(plain_of identity); [ -e "$f" ] || { echo "svi: identity not unsealed (svi unseal)" >&2; exit 3; }
-          pk=$(keypy check "$f") && check_pub "$pk" || die "$f is not the expected keypair"; echo "$pk" ;;
+          pk=$(key_check "$f") && check_pub "$pk" || die "$f is not the expected keypair"; echo "$pk" ;;
   path) valid_name "${2:?usage: svi path NAME}"; plain_of "$2" ;;
   is-sealed) valid_name "${2:?usage: svi is-sealed NAME}"; [ -f "$(sealed_of "$2")" ] ;;
   version|--version) echo "svi $SVI_VERSION" ;;

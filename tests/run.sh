@@ -48,6 +48,14 @@ EOF
 tf "helper: private/public mismatch is rejected" pub "$DISK/bad.json"
 echo '{"not": "a key"}' >"$DISK/junk.json"
 tf "helper: non-keypair is rejected" pub "$DISK/junk.json"
+# svi's own check (bash + openssl, what unseal/status/pubkey use) must agree with the python helper
+KC() { bash -c 'source <(sed -n "/^B58=/,/^  b58 \"\${p\[@\]:12:32}\"; }/p" "$1"); key_check "$2"' _ "$SVI" "$1"; }
+t  "key_check: same pubkey as the helper" test "$(KC "$KEY" 2>/dev/null)" = "$PK"
+t  "key_check: same for another key" test "$(KC "$OTHER" 2>/dev/null)" = "$(pub "$OTHER")"
+tf "key_check: private/public mismatch is rejected" KC "$DISK/bad.json"
+tf "key_check: non-keypair is rejected" KC "$DISK/junk.json"
+printf '[%s]' "$(seq -s, 1 64 | sed 's/^1,/1000,/')" >"$DISK/range.json"
+tf "key_check: a number above 255 is rejected" KC "$DISK/range.json"
 
 # --- init
 tf "seal: refuses before init" "$SVI" seal "$KEY"
