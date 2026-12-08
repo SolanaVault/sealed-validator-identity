@@ -5,6 +5,7 @@
 
 age only reads passphrases from a terminal (by design), so tests drive it through a pty.
 Answers are used in order; the last one repeats. Exit status is the command's.
+With PTY_ATTEST=TEXT in the environment, svi's "type: unchecked" question is answered with TEXT.
 """
 import os
 import pty
@@ -30,6 +31,9 @@ def main():
         sys.stdout.buffer.write(chunk)
         sys.stdout.flush()
         buf += chunk
+        if os.environ.get("PTY_ATTEST") is not None and b"type: unchecked  > " in buf:
+            os.write(fd, (os.environ["PTY_ATTEST"] + "\n").encode())
+            buf = b""
         if (b"Enter passphrase" in buf or b"Confirm passphrase" in buf) and buf.rstrip().endswith(b":"):
             os.write(fd, (answers[min(i, len(answers) - 1)] + "\n").encode())
             i += 1

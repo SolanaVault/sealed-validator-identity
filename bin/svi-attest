@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# svi-attest - before you type the svi passphrase on a server that rebooted, check from a machine you
+# trust (your laptop) that nobody changed what the server runs. Run it HERE, not on the server.
+#
+#   svi-attest record HOST [--deep]   store what HOST runs now as known-good (first time, after updates)
+#   svi-attest check HOST [--deep]    compare HOST with the known-good list; if it matches, tell svi on
+#                                     HOST, so `svi unseal` there no longer asks
+#   svi-attest show HOST              the full differences of the last check
+#
+# HOST is anything ssh accepts (an ssh config alias, user@host). The user needs sudo without a
+# password on HOST, or log in as root. --deep also fetches kernel and initramfs (about 100 MB).
+#
+# Why from outside: someone who reaches the disk (a rescue boot by the hosting provider, or root who
+# stayed hidden until the next reboot) can change the programs that ask for or receive the
+# passphrase. A check that lives on the server can be changed with them; this list lives here, and
+# the collecting script is sent from here on every run.
+#
+# What it cannot do: a server whose kernel was replaced can lie about everything it reads. To make
+# that harder, svi-attest also copies the programs that handle the passphrase byte for byte, hashes
+# them here, and flags a server whose own checksums disagree. Without Secure Boot and a TPM nothing
+# can prove a server is unchanged; this makes a change something an attacker must hide with effort,
+# instead of something nobody looks for.
+#
+# Settings (environment): SVI_ATTEST_DIR (default ~/.svi-attest), SVI_ATTEST_SSH (default ssh).
+# Expected differences can be listed as extended regular expressions, one per line, in
+# SVI_ATTEST_DIR/HOST/ignore (e.g. ^H [0-9a-f]+ /etc/somefile$). Use sparingly.
+set -uo pipefail
+export LC_ALL=C
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+COLLECT=$HERE/../lib/svi-collect.sh
+[ -f "$COLLECT" ] || { echo "svi-attest: missing $COLLECT" >&2; exit 1; }
+BASE=${SVI_ATTEST_DIR:-$HOME/.svi-attest}
+SSH=${SVI_ATTEST_SSH:-ssh}
+
+die(){ echo "svi-attest: $*" >&2; exit 1; }
+usage(){ awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 64; }
+if command -v sha256sum >/dev/null; then sha(){ sha256sum | cut -c1-64; }
+else sha(){ shasum -a 256 | cut -c1-64; }; fi
+
+cmd=${1:-}; host=${2:-}; deep=0; local_=0
+[ -n "$cmd" ] && [ -n "$host" ] || usage
+shift 2
+for a in "$@"; do case "$a" in --deep) deep=1 ;; --local) local_=1 ;; *) usage ;; esac; done
+case "$host" in -*|*/*|*' '*) die "bad host '$host'" ;; esac
+D=$BASE/$host
+umask 077; mkdir -p "$D" || die "cannot create $D"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/svi-attest.XXXXXX") || die "mktemp"
+CM=$TMP/cm
+
+# remote: run a command on HOST as root. --local (testing svi-attest itself on one machine) runs it
+# right here, which proves nothing about this machine: never use it to decide whether to unseal.
+remote(){
+  if [ "$local_" = 1 ]; then sudo -n "$@"
+  else $SSH -o ControlMaster=auto -o ControlPath="$CM" -o ControlPersist=60 -o BatchMode=yes \
+       "$host" sudo -n "$(printf '%q ' "$@")"; fi; }
+cleanup(){ [ "$local_" = 1 ] || $SSH -o ControlPath="$CM" -O exit "$host" >/dev/null 2>&1; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+# what is fetched byte for byte: everything that touches the passphrase or the key, and the tools
+# the collecting script uses to compute checksums
+RAW="/usr/local/sbin/svi /usr/local/sbin/vkt /usr/bin/age /usr/bin/age-keygen /usr/bin/sudo /usr/bin/bash
+     /usr/bin/openssl /usr/bin/sha256sum /usr/bin/find /usr/bin/xargs /usr/bin/sort /usr/bin/grep /usr/sbin/sshd
+     /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/libpam.so.0"
+DEEP="/boot/vmlinuz /boot/initrd.img"
+
+collect(){ local out=$1 p list
+  [ "$local_" = 1 ] && echo "svi-attest: --local: checking THIS machine, from itself (testing only)" >&2
+  echo "collecting from $host (about a minute) ..." >&2
+  remote bash -s < "$COLLECT" > "$out.c" || die "could not run the check on $host (ssh, or sudo without a password?)"
+  grep -q '^I boot_id ' "$out.c" || die "no usable answer from $host"
+  list=$RAW; [ "$deep" = 1 ] && list="$list $DEEP"
+  # svi's own files: the folder its link points to
+  p=$(remote readlink -f /usr/local/sbin/svi < /dev/null 2>/dev/null) && [ -n "$p" ] && list="$list $p ${p%/bin/svi}/lib/svi_key.py"
+  p=$(remote readlink -f /usr/local/sbin/vkt < /dev/null 2>/dev/null) && [ -n "$p" ] && list="$list $p"
+  : > "$out.r"
+  for p in $list; do
+    p=$(remote readlink -f "$p" < /dev/null 2>/dev/null) || continue
+    [ -n "$p" ] || continue
+    printf 'R %s %s\n' "$(remote cat -- "$p" < /dev/null | sha)" "$p" >> "$out.r"
+  done
+  sort -u "$out.c" "$out.r" > "$out"; }
+
+# checksums the server reports for files that were also copied here and hashed here
+lies(){ awk '$1 == "R" { r[$3] = $2 } $1 == "H" { h[$3] = $2 }
+             END { for (p in r) if ((p in h) && h[p] != r[p]) print p }' "$1"; }
+
+body(){ grep -v '^I ' "$1" | if [ -s "$D/ignore" ]; then grep -vEf "$D/ignore"; else cat; fi; }
+info(){ sed -n "s/^I $2 //p" "$1"; }
+
+describe(){ local f=$1
+  echo "  host:      $host"
+  echo "  collected: $(info "$f" collected)   booted: $(info "$f" booted)   kernel: $(sed -n 's/^K release //p' "$f")"
+  local bc; bc=$(info "$f" bootcurrent)
+  [ -n "$bc" ] && echo "  firmware booted entry $bc: $(sed -n "s/^E Boot$bc[* ] *\([^	]*\).*/\1/p" "$f" | head -1)"
+  echo "  items:     $(grep -c '^H ' "$f") files, $(grep -c '^R ' "$f") fetched byte for byte"; }
+
+cmd_record(){ local new=$TMP/new l
+  collect "$new"
+  l=$(lies "$new")
+  [ -z "$l" ] || { echo "REFUSED: $host reports checksums that differ from the bytes it sent:"; echo "$l"
+                   echo "Do not trust this server. Nothing was recorded."; exit 2; }
+  [ -f "$D/manifest" ] && cp "$D/manifest" "$D/manifest.$(date -u +%Y%m%dT%H%M%SZ)"
+  cp "$new" "$D/manifest"
+  echo "recorded as known-good: $D/manifest"; describe "$D/manifest"; }
+
+cmd_check(){ local new=$TMP/new old=$D/manifest l gone added nb mp c0 c1 bad=0 bid
+  [ -f "$old" ] || die "nothing recorded for $host yet: run 'svi-attest record $host' while you trust it"
+  collect "$new"; cp "$new" "$D/last-check"
+  echo "check of $host against the list recorded $(info "$old" collected)"; describe "$new"
+  l=$(lies "$new")
+  if [ -n "$l" ]; then bad=1
+    echo; echo "!! $host reports checksums that differ from the bytes it sent - it is lying about its files:"
+    echo "$l" | sed 's/^/   /'; fi
+
+  body "$old" > "$TMP/o"; body "$new" > "$TMP/n"
+  comm -23 "$TMP/o" "$TMP/n" | sed 's/^/- /' > "$TMP/gone"
+  comm -13 "$TMP/o" "$TMP/n" | sed 's/^/+ /' > "$TMP/added"
+  # recorded and current line of the same path next to each other
+  cat "$TMP/gone" "$TMP/added" | awk '{ p = $0; sub(/ -> .*/, "", p); n = split(p, f, " "); print f[n] "\t" $0 }' \
+    | sort -t "$(printf '\t')" -k1,1 -s | cut -f2- > "$D/last-diff"
+  gone=$(wc -l < "$TMP/gone" | tr -d ' '); added=$(wc -l < "$TMP/added" | tr -d ' ')
+  if [ "$gone$added" != 00 ]; then bad=1
+    echo; echo "!! differences ($gone lines gone or changed, $added new or changed; - recorded, + now):"
+    head -80 "$D/last-diff" | cut -c1-200 | sed 's/^/   /'
+    [ "$(wc -l < "$D/last-diff")" -gt 80 ] && echo "   ... all of it: svi-attest show $host"
+  fi
+
+  # each boot of the server mounts its root filesystem once; more mounts than boots: the disk was
+  # mounted by something else, such as a rescue system
+  nb=$( { info "$new" boot; info "$new" boot_id | tr -d -; } | sort -u | grep -vxFf <( { info "$old" boot; info "$old" boot_id | tr -d -; } | sort -u) | wc -l | tr -d ' ')
+  echo; echo "  boots since recorded: $nb"
+  while read -r mp c1; do
+    c0=$(info "$old" mounts | awk -v m="$mp" '$1 == m { print $2 }')
+    [ -n "$c0" ] || continue
+    if [ "$c1" -lt "$c0" ]; then echo "  $mp: mount count went from $c0 to $c1 (reset by fsck, or on purpose): cannot judge"
+    elif [ $((c1 - c0)) -gt "$nb" ]; then bad=1
+      echo "!! $mp was mounted $((c1 - c0)) times across $nb boots of this system: mounted elsewhere too (rescue system?)"
+    else echo "  $mp: mounted $((c1 - c0)) times, as expected"; fi
+  done < <(info "$new" mounts)
+
+  echo
+  if [ "$bad" = 0 ]; then
+    bid=$(info "$new" boot_id)
+    echo "MATCH: $host runs what you recorded."
+    if [ "$local_" = 1 ]; then echo "(--local: not telling svi; this run proves nothing)"
+    elif out=$(remote /usr/local/sbin/svi attested "$bid" "$(sha < "$old")" < /dev/null 2>&1); then
+      echo "told svi on $host: unseal will not ask again until its next reboot."
+    else echo "(could not tell svi on $host - an older svi? It will ask; answer that you checked.)"; fi
+    return 0
+  fi
+  echo "DO NOT UNSEAL $host until you can explain every difference above."
+  echo "If they are your own changes (package updates, a new Firedancer release), record them:"
+  echo "   svi-attest record $host"
+  echo "If not: keep the validator on the standby, and investigate this server."
+  return 1; }
+
+case "$cmd" in
+  record) cmd_record ;;
+  check) cmd_check ;;
+  show) [ -f "$D/last-diff" ] || die "no check of $host yet"; cat "$D/last-diff" ;;
+  *) usage ;;
+esac

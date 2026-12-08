@@ -16,12 +16,13 @@
 #   svi audit [--exclude DIR]... [PATH...]          find plaintext keypair files (default: /)
 #   svi path NAME / svi is-sealed NAME              for other tools: unsealed path / exit 0 if sealed
 #   svi pubkey                                      the unsealed identity's pubkey (for other tools)
+#   svi attested BOOT_ID [LIST_HASH]                for svi-attest: this boot was checked from outside
 #
 # Settings: /etc/svi/svi.conf (or SVI_CONF=FILE), see config/svi.conf.example.
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.2.2
+SVI_VERSION=0.3.0
 SELF=$(readlink -f "$0")
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 KEYPY=$ROOT/lib/svi_key.py
@@ -33,7 +34,7 @@ SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
 read_conf(){ local k v
   [ -r "$SVI_CONF" ] || return 0
   while IFS='=' read -r k v; do
-    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER) ;; *) continue ;; esac
+    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST) ;; *) continue ;; esac
     v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"}
     case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
     printf -v "$k" '%s' "$v"
@@ -44,6 +45,7 @@ SVI_RUN=${SVI_RUN:-/run/svi}            # unsealed files (must be RAM)
 SVI_OWNER=${SVI_OWNER:-root}
 SVI_PUBKEY=${SVI_PUBKEY:-}
 SVI_RECIPIENT=${SVI_RECIPIENT:-}
+SVI_ATTEST=${SVI_ATTEST:-ask}       # ask | require | off: see attest_gate
 MASTER=$SVI_DIR/master.age
 
 die(){ echo "svi: $*" >&2; exit 1; }
@@ -114,10 +116,41 @@ check_pub(){ [ -z "$SVI_PUBKEY" ] || [ "$1" = "$SVI_PUBKEY" ]; }
 need_master(){ [ -f "$MASTER" ] || die "no master key at $MASTER (run: svi init)"
   [ -n "$SVI_RECIPIENT" ] || die "SVI_RECIPIENT is not set in $SVI_CONF (svi init writes it)"; }
 
+# Before the first passphrase of every boot: was the server checked from outside since it booted?
+# Someone who reached the disk (a rescue boot by the provider, or root that stayed hidden until the
+# reboot) can change the programs that read the passphrase; a reboot is when such a change takes
+# effect. `svi-attest check` - run on your own machine - compares the server with a list kept there
+# and, on a match, tells svi through `svi attested`. The note lives in RAM, so every boot asks anew.
+# The note is no proof (root on the server can write it too): it makes sure a person decides.
+# SVI_ATTEST=ask: without a check, type "unchecked" to go on; require: refuse; off: never ask.
+ATTESTED=$SVI_RUN/.attested
+boot_id(){ cat /proc/sys/kernel/random/boot_id; }
+attest_gate(){ local ans host
+  case "$SVI_ATTEST" in off) return 0 ;; ask|require) ;; *) die "SVI_ATTEST must be ask, require or off (is '$SVI_ATTEST')" ;; esac
+  [ -f "$ATTESTED" ] && [ "$(head -1 "$ATTESTED")" = "$(boot_id)" ] && return 0
+  host=$(hostname)
+  { echo "svi: nobody confirmed this server is unchanged since it booted ($(uptime -s 2>/dev/null))."
+    echo "     If that reboot was not yours, someone may have changed the programs that read this"
+    echo "     passphrase. From your own machine first run:   svi-attest check $host"
+    echo "     (one-time setup there: svi-attest record $host - see svi's README, 'After a reboot')."; } >&2
+  [ "$SVI_ATTEST" = require ] && die "refusing without a check (SVI_ATTEST=require)"
+  [ -r /dev/tty ] && [ -w /dev/tty ] || die "refusing without a check (no terminal to ask on)"
+  printf '%s' "     To go ahead WITHOUT the check, type: unchecked  > " > /dev/tty
+  IFS= read -r ans < /dev/tty || ans=""
+  [ "$ans" = unchecked ] || die "not unsealing. Run the check, then try again."
+  prep_run; printf '%s\nunchecked %s by %s\n' "$(boot_id)" "$(date -u +%FT%TZ)" "${SUDO_USER:-$(id -un)}" > "$ATTESTED"; }
+
+cmd_attested(){ local bid=${1:-} h=${2:-}
+  [[ "$bid" =~ ^[0-9a-f-]{32,36}$ ]] || die "usage: svi attested BOOT_ID [LIST_HASH]"
+  [[ "$h" =~ ^[0-9a-f]{0,64}$ ]] || die "bad list hash"
+  [ "${bid//-/}" = "$(boot_id | tr -d -)" ] || die "that check was of another boot ($bid), this is $(boot_id): check again"
+  prep_run; printf '%s\nattested %s list %s\n' "$(boot_id)" "$(date -u +%FT%TZ)" "${h:-?}" > "$ATTESTED"
+  echo "svi: noted: this boot was checked from outside (svi-attest); unseal will not ask until the next reboot"; }
+
 # master key: decrypt into RAM once per command (one passphrase prompt), shred on exit
 MKEY=""
 open_master(){ [ -n "$MKEY" ] && return 0
-  need_master; prep_run; MKEY=$SVI_RUN/.master.$$
+  need_master; attest_gate; prep_run; MKEY=$SVI_RUN/.master.$$
   trap 'shred_f "$MKEY" >/dev/null 2>&1; [ -n "${TMPF:-}" ] && shred_f "$TMPF" >/dev/null 2>&1; true' EXIT
   echo "passphrase for $MASTER:" >&2
   age -d -o "$MKEY" "$MASTER" || die "wrong passphrase or damaged $MASTER"
@@ -303,6 +336,7 @@ case "${1:-}" in
   wait) shift; cmd_wait "$@" ;;
   verify) shift; cmd_verify ;;
   passwd) shift; cmd_passwd ;;
+  attested) shift; cmd_attested "$@" ;;
   audit) shift; cmd_audit "$@" ;;
   pubkey) f=$(plain_of identity); [ -e "$f" ] || { echo "svi: identity not unsealed (svi unseal)" >&2; exit 3; }
           pk=$(key_check "$f") && check_pub "$pk" || die "$f is not the expected keypair"; echo "$pk" ;;

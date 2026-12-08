@@ -35,6 +35,7 @@ cat >"$DISK/svi.conf" <<EOF
 SVI_DIR=$DISK/sealed
 SVI_RUN=$RAM/svi
 SVI_OWNER=$(id -un)
+SVI_ATTEST=off
 EOF
 export SVI_CONF=$DISK/svi.conf
 U=$RAM/svi/identity.json UT=$RAM/svi/cherry-api-token
@@ -159,6 +160,36 @@ t  "  ... names it" grep -q "PLAINTEXT ON DISK" "$DISK/audit.out"
 t  "  ... and accepts the RAM copy" grep -q "unsealed copy: expected" "$DISK/audit.out"
 rm -f "$KEY" "$DISK/bad.json"
 t  "audit: clean once the plaintext is gone" "$SVI" audit "$DISK" "$RAM"
+"$SVI" wipe >/dev/null
+
+# --- after a reboot: ask before the passphrase unless the boot was checked from outside
+attest(){ sed -i "s/^SVI_ATTEST=.*/SVI_ATTEST=$1/" "$SVI_CONF"; }
+BID=$(cat /proc/sys/kernel/random/boot_id)
+attest require
+tf "attest=require: no check this boot -> refused" pty "$P2" "$SVI" unseal identity
+saw "  ... says what to run" "svi-attest check"
+saw "  ... before asking for the passphrase" "pty answered 0"
+tf "attested: a check of another boot is refused" "$SVI" attested 00000000-0000-0000-0000-000000000000
+tf "attested: garbage is refused" "$SVI" attested 'x; touch /tmp/pwned'
+t  "attested: this boot" "$SVI" attested "$BID" "$(printf %064d 7)"
+t  "  ... unseal then goes ahead" pty "$P2" "$SVI" unseal identity
+"$SVI" wipe >/dev/null
+rm -f "$RAM/svi/.attested"
+attest ask
+tf "attest=ask: no terminal -> refused" sh -c "setsid '$SVI' unseal identity </dev/null"
+tf "attest=ask: any other answer -> refused" env PTY_ATTEST=yes python3 "$PTY" "$P2" -- "$SVI" unseal identity
+t  "  ... and nothing unsealed" test ! -e "$U"
+t  "attest=ask: 'unchecked' -> asks the passphrase, unseals" env PTY_ATTEST=unchecked python3 "$PTY" "$P2" -- "$SVI" unseal identity
+t  "  ... the choice is noted for this boot" grep -q "^unchecked " "$RAM/svi/.attested"
+t  "  ... the next unseal in this boot does not ask again" pty "$P2" "$SVI" unseal cherry-api-token
+"$SVI" wipe >/dev/null
+printf 'stale-boot-id\nattested\n' > "$RAM/svi/.attested"
+tf "attest=ask: a note from an earlier boot does not count" sh -c "setsid '$SVI' unseal identity </dev/null"
+rm -f "$RAM/svi/.attested"
+attest bogus
+tf "attest: an unknown setting is refused" pty "$P2" "$SVI" unseal identity
+attest off
+t  "attest=off: never asks" pty "$P2" "$SVI" unseal identity
 "$SVI" wipe >/dev/null
 
 echo "-- $PASS passed, $FAIL failed"

@@ -39,6 +39,12 @@ Be clear about this before relying on it:
   [validator-key-tripwire](https://github.com/SolanaVault/validator-key-tripwire) (`vkt`) raises
   the bar there: it refuses and reports every read of the unsealed key by anything but your
   validator and svi, and can't be switched off without its own password.
+- **A server that was changed before you unseal.** Someone who reaches the disk while the
+  validator is down (a rescue boot by the hosting provider, or root who planted something that
+  starts with the next boot) can change the programs that read your passphrase. After a reboot,
+  svi asks whether you checked the server first, and `svi-attest` does that check from your own
+  machine ([After a reboot](#after-a-reboot-check-before-you-unseal-svi-attest)). Without Secure
+  Boot and a TPM no check can prove a server is unchanged; it can make an unnoticed change hard.
 - **A weak passphrase.** A stolen sealed file can be attacked offline with unlimited guesses. Use
   6+ random words or 20+ random characters, and keep the passphrase off the server.
 - **Copies you already made.** A plaintext key that has been on a disk may survive deletion (see
@@ -58,6 +64,7 @@ svi status                                       what is sealed/unsealed; exit 0
 svi wait [NAME] [--timeout S]                    block until NAME (default identity) is unsealed
 svi verify                                       passphrase -> check every sealed file opens
 svi passwd                                       change the passphrase
+svi attested BOOT_ID [LIST_HASH]                 for svi-attest: this boot was checked from outside
 svi audit [--exclude DIR]... [PATH...]           find plaintext keypair files (default: /)
 svi pubkey                                       the unsealed identity's pubkey (for other tools)
 ```
@@ -117,6 +124,69 @@ DISK 3Fh2...Ab1c  /home/sol/vote-account-keypair.json
 -- 1 plaintext copy/copies of the identity 7xKX...q9Ff on disk
 ```
 
+## After a reboot: check before you unseal (`svi-attest`)
+
+The key is in RAM, so a reboot takes it away and you unseal again. That moment is what an attacker
+who reached the disk would wait for: they boot the server into a rescue system (anyone in control
+of the hosting provider's panel can), change a program that reads the passphrase (`age`, `sudo`,
+your shell's startup files, the kernel, ...) and reboot it. Or root on the running server plants
+the change to take effect at the next boot. The next `svi unseal` would then hand them the key.
+
+So before the first passphrase of every boot svi asks:
+
+```
+svi: nobody confirmed this server is unchanged since it booted (2026-01-09 04:12:03).
+     If that reboot was not yours, someone may have changed the programs that read this
+     passphrase. From your own machine first run:   svi-attest check validator1
+     To go ahead WITHOUT the check, type: unchecked  >
+```
+
+`svi-attest` runs on **your own machine** (a laptop you trust; macOS or Linux, bash and ssh), not on
+the server: a check stored on the server could be changed along with everything else.
+
+```
+git clone https://github.com/SolanaVault/sealed-validator-identity      # on your laptop
+sealed-validator-identity/bin/svi-attest record validator1    # once, while you trust the server
+sealed-validator-identity/bin/svi-attest check validator1     # after every reboot, before unsealing
+```
+
+`HOST` is whatever `ssh` accepts; the user needs `sudo` without a password there (or log in as
+root). `record` stores the server's state in `~/.svi-attest/HOST/`; `check` collects it again and
+compares:
+
+- a checksum of every file under `/boot`, `/usr`, `/etc`, `/opt`, `/root`, cron, the shell startup
+  files and `authorized_keys` of every user, plus every program named by a service, a timer or a
+  cron job, and what links point to - with owner and mode (a new setuid program shows up);
+- the first MiB of each partitioned disk and every unmounted EFI partition (where firmware finds
+  something to boot), the firmware boot entries, the kernel version and command line, and the loaded
+  kernel modules;
+- the programs that handle the passphrase and the key (`svi`, `vkt`, `age`, `sudo`, `bash`,
+  `sshd`, libc, libcrypto, libpam, and the tools the check itself uses) are also copied byte for byte
+  and hashed on your machine. If the server's own checksum of such a file differs, the server is
+  lying about its files, and the check says so. `--deep` adds the kernel and initramfs (~100 MB);
+- the root filesystem's mount count: each boot of the server mounts it once. More mounts than boots
+  means something else mounted the disk, such as a rescue system.
+
+If everything matches, `svi-attest` tells svi (`svi attested`), and unseal goes ahead without asking
+until the next reboot. Otherwise it lists the differences and says **do not unseal**. Differences you
+caused yourself (package updates, a new Firedancer release, a config change) are expected: look at
+them, then `svi-attest record HOST` again. Record again after every change you make, so a check
+after an unexpected reboot shows only what you didn't do.
+
+The script that collects all this is sent from your machine on every run (`ssh HOST sudo bash -s`),
+never installed on the server.
+
+What it cannot do: a server that boots a kernel the attacker replaced can answer every question
+with the old answers. Copying the passphrase programs byte for byte makes that more work: the
+replacement must recognise and fake those reads too. A server with Secure Boot and a TPM can prove
+what it booted; most bare-metal rentals have neither. Treat a match as "no sign of a change", and an
+unexpected reboot as a reason to look closer anyway: in doubt, keep the validator on the standby.
+
+`SVI_ATTEST` in `/etc/svi/svi.conf`: `ask` (default) asks as above; `require` refuses to unseal
+without a check; `off` never asks. The note that this boot was checked (or that you typed
+`unchecked`) lives in `SVI_RUN`, so it is gone with the next reboot. Root on the server can write it
+too: the question makes sure a person decides; it is no proof.
+
 ## Status
 
 Young software: use it, but watch the first runs. Tested in production on Firedancer (Ubuntu 26.04),
@@ -144,6 +214,7 @@ sudo svi init                                            # choose the passphrase
 | `SVI_DIR` | `/etc/svi` | sealed files and `master.age` (on disk) |
 | `SVI_RUN` | `/run/svi` | unsealed files; must be on tmpfs/ramfs |
 | `SVI_OWNER` | `root` | owner of the unsealed files: the user that reads them |
+| `SVI_ATTEST` | `ask` | after a reboot, before the passphrase: `ask`, `require` or `off` ([After a reboot](#after-a-reboot-check-before-you-unseal-svi-attest)) |
 
 ## Moving an existing validator to svi
 
@@ -251,6 +322,10 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
 ```
 tests/run.sh       # throwaway keypairs only; no root needed
 ```
+
+`svi-attest` has no automated test yet. `svi-attest record|check NAME --local` runs it against the
+machine it runs on (as root, through `sudo`) to try it out. That proves nothing about the machine:
+never use `--local` to decide whether to unseal.
 
 ## License
 

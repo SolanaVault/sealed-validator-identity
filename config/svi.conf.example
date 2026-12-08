@@ -15,3 +15,8 @@ SVI_RUN=/run/svi
 # Owner of the unsealed files: root for ods and most Firedancer setups, the validator user
 # (e.g. sol) for Agave started on the staked key.
 SVI_OWNER=root
+
+# After a reboot, before the first passphrase: was the server checked from your own machine with
+# svi-attest (README, "After a reboot")? ask: without a check, type "unchecked" to go on;
+# require: refuse without a check; off: never ask.
+SVI_ATTEST=ask
