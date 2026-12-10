@@ -309,11 +309,19 @@ t  "the cleanup traps run shred_f UNSILENCED (only || true: the warning has to g
 # the same double failure through the real CLI with the REAL shred and rm: a directory that may not
 # be written to answers the unlink with the same EACCES the belt gives a key shred could not record,
 # so both destroyers fail for real. wipe must claim nothing was wiped, shout about each file, and
-# come back nonzero (it still wipes what it can and never dies half-way).
+# come back nonzero (it still wipes what it can and never dies half-way). Under ROOT the EACCES prop
+# does not exist (root ignores dir permissions) - the root-shaped version of "the belt denied the
+# unlink" is vkt's own live_guard (armed box: shred of a realm file by an untrusted task is refused
+# by the kernel), so here the case is honestly skipped as root, not silently passed.
+if [ "$(id -u)" = 0 ]; then
+  ok "wipe: shred and rm both fail [root: EACCES prop impossible; kernel-belt case lives in vkt live_guard - skipped]"
+  ok "  ... each stranded file named, with the vkt pointer [root: skipped]"
+else
 t  "wipe: shred and rm both fail -> no 'wiped:' claim, both files shouted, exit nonzero" \
    sh -c "mkdir -p '$RAM/svi'; echo a > '$RAM/svi/ro-a'; echo b > '$RAM/svi/ro-b'; chmod 500 '$RAM/svi'; '$SVI' wipe ro-a ro-b >'$DISK/wipefail.out' 2>&1; rc=\$?; stayed=0; [ -e '$RAM/svi/ro-a' ] && [ -e '$RAM/svi/ro-b' ] && stayed=1; chmod 700 '$RAM/svi'; rm -f '$RAM/svi/ro-a' '$RAM/svi/ro-b'; [ \"\$rc\" != 0 ] && [ \"\$stayed\" = 1 ] && [ \"\$(grep -c 'could not destroy' '$DISK/wipefail.out')\" = 2 ] && ! grep -q 'wiped:' '$DISK/wipefail.out' && grep -q 'may still hold plaintext' '$DISK/wipefail.out'"
 t  "  ... each stranded file named, with the vkt pointer" \
    sh -c "grep -q 'could not destroy $RAM/svi/ro-a - PLAINTEXT MAY REMAIN' '$DISK/wipefail.out' && grep -q 'could not destroy $RAM/svi/ro-b' '$DISK/wipefail.out' && grep -q 'check vkt alerts' '$DISK/wipefail.out'"
+fi
 t  "  ... and a plain wipe of a destroyable file still says 'wiped:' with no warning" \
    sh -c "mkdir -p '$RAM/svi'; echo x > '$RAM/svi/oktok'; '$SVI' wipe oktok 2>&1 | grep -q 'wiped: oktok' && [ ! -e '$RAM/svi/oktok' ]"
 rm -f "$DISK/strand" "$DISK/shred-stub-hit" "$DISK/rm-stub-hit" "$DISK/wipefail.out" \
