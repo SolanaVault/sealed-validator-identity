@@ -150,11 +150,16 @@ SHRED_BIN=$(absbin shred)       || die "shred is not installed (Debian/Ubuntu: a
 # vkt armed could plant a FIFO (age -d then blocks) or a symlink (age -o follows: overwrite ANY
 # file as root). The name now carries a random suffix, once per command (openssl rand, the seed
 # pipe's resolved binary, else urandom through od|tr), AND every temp is created EXCLUSIVELY
-# beforehand (O_EXCL via set -C; mode 600 via the umask) which age -o then writes into - age's
-# own open is O_TRUNC, never O_EXCL. Under vkt >= 0.4.0 both halves are moot (untrusted creates
-# in /run/svi are kernel-refused) - they stay for the disarmed boot and for boxes overriding
-# guard_gate, and shell redirection is used (bash builtin: svi's own trusted opens, never a
-# PATH-found mktemp whose open an untrusted name would perform).
+# beforehand (O_EXCL via set -C; mode 600 via the umask) - which catches a pre-planted inode
+# (FIFOs included: EEXIST fires before any FIFO can block us) and is kept exactly for that.
+# age then writes into the file WE created through a SHELL REDIRECTION, never -o: age (1.2.1)
+# REFUSES any -o whose output exists ("file exists", confirmed on the test box), so the probe+
+# -o combo of 0.3.0-0.3.3 broke every passphrase flow. The redirect is a plain O_TRUNC open
+# (no set -C - the file is ours); armed, vkt's BPF makes unlink/rename of a key-dir child
+# impossible for anyone else, so the entry cannot be swapped between probe and write; unarmed,
+# the worst case stays the same DoS class as before - never a write into a foreign inode.
+# (shell redirection is a bash builtin: svi's own trusted opens, never a PATH-found mktemp
+# whose open an untrusted name would perform).
 set_RND(){ local r
   r=$("$ENV_BIN" -i LANG=C "$OPENSSL_BIN" rand -hex 4 2>/dev/null) || r=""
   [[ $r =~ ^[0-9a-f]{8}$ ]] || r=$("$OD_BIN" -An -tx1 -N4 </dev/urandom 2>/dev/null | "$TR_BIN" -d ' \n') || r=""
@@ -303,7 +308,7 @@ open_master(){ [ -n "$MKEY" ] && return 0
   trap 'shred_f "$MKEY" >/dev/null 2>&1; [ -n "${TMPF:-}" ] && shred_f "$TMPF" >/dev/null 2>&1; \
         [ -n "${OUTTMP:-}" ] && "${RM_BIN}" -f "$OUTTMP"; true' EXIT
   echo "passphrase for $MASTER:" >&2
-  age -d -o "$MKEY" "$MASTER" || die "wrong passphrase or damaged $MASTER"
+  age -d "$MASTER" > "$MKEY" || die "wrong passphrase or damaged $MASTER"
   [ "$(age-keygen -y "$MKEY")" = "$SVI_RECIPIENT" ] || die "$MASTER does not match SVI_RECIPIENT in $SVI_CONF"; }
 
 set_conf(){ local k=$1 v=$2
@@ -317,17 +322,17 @@ cmd_init(){ local tmp rcp chk
   prep_run; "${INSTALL_BIN}" -d -m 700 "$SVI_DIR"
   temp_in_run tmp newmaster; TMPF=$tmp
   trap 'shred_f "$TMPF" >/dev/null 2>&1; "${RM_BIN}" -f "$MASTER.tmp"; true' EXIT
-  age-keygen -o "$tmp" 2>/dev/null; rcp=$(age-keygen -y "$tmp")
+  age-keygen > "$tmp" 2>/dev/null; rcp=$(age-keygen -y "$tmp")
   echo "Choose the svi passphrase: 6+ random words or 20+ random characters. Anyone who copies the"
   echo "sealed files can try passphrases offline forever. Store it outside this server."
   echo "(An empty answer makes age generate one; it is then shown once - write it down.)"
   # a planted MASTER.tmp is refused here (trap set earlier, so its rm also CLEARS that plant: fine,
   # those are only the planter's bytes - the real $MASTER is only ever replaced by the mv below)
   create_excl "$MASTER.tmp"
-  age -p -o "$MASTER.tmp" "$tmp" || die "age failed; nothing written"
+  age -p "$tmp" > "$MASTER.tmp" || die "age failed; nothing written"
   echo "Type the passphrase once more to verify:"
   temp_in_run chk chk
-  if ! age -d -o "$chk" "$MASTER.tmp" || ! cmp -s "$chk" "$tmp"; then shred_f "$chk"; die "verification failed (wrong passphrase?); nothing written"; fi
+  if ! age -d "$MASTER.tmp" > "$chk" || ! cmp -s "$chk" "$tmp"; then shred_f "$chk"; die "verification failed (wrong passphrase?); nothing written"; fi
   shred_f "$chk"; "${MV_BIN}" "$MASTER.tmp" "$MASTER"; chmod 600 "$MASTER"
   set_conf SVI_RECIPIENT "$rcp"
   echo "master key: $MASTER  (recipient $rcp, written to $SVI_CONF)"
@@ -357,10 +362,10 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
   [ ! -e "$out" ] || die "$out already exists; svi never overwrites a sealed file - move it away first"
   [ -n "${RND:-}" ] || set_RND
   OUTTMP=$out.tmp.$RND; create_excl "$OUTTMP"   # random too: a fixed $out.tmp in SVI_DIR is plantable; open_master's EXIT trap removes it if we die unpublished
-  age -r "$SVI_RECIPIENT" -o "$OUTTMP" "$in" || { "${RM_BIN}" -f "$OUTTMP"; die "age failed; nothing written"; }
+  age -r "$SVI_RECIPIENT" "$in" > "$OUTTMP" || { "${RM_BIN}" -f "$OUTTMP"; die "age failed; nothing written"; }
   if ((rmplain)); then   # before destroying the plaintext, prove the sealed file opens
     open_master; temp_in_run TMPF verify
-    if ! age -d -i "$MKEY" -o "$TMPF" "$OUTTMP" || ! cmp -s "$TMPF" "$in"; then "${RM_BIN}" -f "$OUTTMP"; die "verification failed; nothing written"; fi
+    if ! age -d -i "$MKEY" "$OUTTMP" > "$TMPF" || ! cmp -s "$TMPF" "$in"; then "${RM_BIN}" -f "$OUTTMP"; die "verification failed; nothing written"; fi
     shred_f "$TMPF"; fi
   "${MV_BIN}" "$OUTTMP" "$out"; chmod 600 "$out"; OUTTMP=""
   echo "sealed: $name -> $out${pk:+  ($pk)}"
@@ -386,7 +391,7 @@ unseal_one(){ local name=$1 src dst pk
   [ -f "$src" ] || die "nothing sealed under the name '$name' ($src)"
   if [ -e "$dst" ]; then echo "already unsealed: $name -> $dst"; return 0; fi
   temp_in_run TMPF unseal
-  age -d -i "$MKEY" -o "$TMPF" "$src" || die "could not decrypt $src"
+  age -d -i "$MKEY" "$src" > "$TMPF" || die "could not decrypt $src"
   if [ "$name" = identity ]; then
     pk=$(key_check "$TMPF") || die "$src does not contain a usable Solana keypair"
     check_pub "$pk" || die "$src holds $pk, not SVI_PUBKEY $SVI_PUBKEY - refusing"; fi
@@ -443,7 +448,7 @@ cmd_verify(){ local n src
   need age age-keygen openssl python3; guard_gate; open_master
   for n in $(sealed_names); do src=$(sealed_of "$n")
     if [ "$n" = identity ]; then
-      temp_in_run TMPF verify; age -d -i "$MKEY" -o "$TMPF" "$src" || die "$n: does not open"
+      temp_in_run TMPF verify; age -d -i "$MKEY" "$src" > "$TMPF" || die "$n: does not open"
       key_check "$TMPF" >/dev/null || die "$n: not a usable keypair"; shred_f "$TMPF"
     else age -d -i "$MKEY" "$src" >/dev/null || die "$n: does not open"; fi
     echo "ok: $n"; done; }
@@ -452,10 +457,10 @@ cmd_passwd(){ local chk
   need age age-keygen python3; guard_gate; open_master   # prompts only under the armed guard
   echo "Choose the NEW passphrase:"
   create_excl "$MASTER.new"
-  age -p -o "$MASTER.new" "$MKEY" || { "${RM_BIN}" -f "$MASTER.new"; die "age failed; passphrase unchanged"; }
+  age -p "$MKEY" > "$MASTER.new" || { "${RM_BIN}" -f "$MASTER.new"; die "age failed; passphrase unchanged"; }
   echo "Type the NEW passphrase once more to verify:"
   temp_in_run chk chk; TMPF=$chk
-  if ! age -d -o "$chk" "$MASTER.new" || ! cmp -s "$chk" "$MKEY"; then "${RM_BIN}" -f "$MASTER.new"; die "verification failed; passphrase unchanged"; fi
+  if ! age -d "$MASTER.new" > "$chk" || ! cmp -s "$chk" "$MKEY"; then "${RM_BIN}" -f "$MASTER.new"; die "verification failed; passphrase unchanged"; fi
   shred_f "$chk"; "${MV_BIN}" "$MASTER.new" "$MASTER"
   echo "passphrase changed. Replace your off-server copy of $MASTER too (the old copy opens with the old passphrase)."; }
 

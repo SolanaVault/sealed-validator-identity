@@ -17,7 +17,8 @@ What svi does and does not protect against is described in the README
 ## Hardening log
 
 - **0.3.3** (pairs with vkt 0.4.0; closes the plant/alias classes found in review): RAM temps are
-  randomly suffixed and created with `O_EXCL` before `age -o` runs (pre-planted FIFO/symlink under
+  randomly suffixed and created with `O_EXCL` before `age` writes into them by shell redirection
+  (`age -o` refuses existing outputs; pre-planted FIFO/symlink under
   a PID-guessable name is refused); the tools on the secret path (`mv` publishes the plaintext,
   `readlink` gates seal, `install` sets the secret dirs, `findmnt`+`swapon` answer the tmpfs/no-swap
   gate, plus `rm`/`cat`/`shred`) run from absolute paths resolved once at startup; `unseal`,

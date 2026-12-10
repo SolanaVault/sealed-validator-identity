@@ -347,7 +347,9 @@ never use `--local` to decide whether to unseal.
 - **0.3.3** (hardening for the vkt 0.4.0 era, no format changes):
   - every RAM temp gets a random suffix (`.unseal.$$` → `.unseal.$$.<8 hex>`, drawn once per
     command via the pinned openssl, falling back to urandom through od) **and** is created
-    exclusively right before `age -o` writes it — the pre-plant/FIFO/symlink class on
+    exclusively right before `age` writes into it via shell redirection (`age -o` refuses an
+    existing output file, so the file we just created is written through `>`) — the pre-plant/
+    FIFO/symlink class on
     PID-guessable names is dead;
   - `mv`, `readlink`, `install`, `findmnt`, `swapon`, `rm`, `cat` (and `shred`) are resolved once
     at startup and run by absolute path, so a plant early in PATH can no longer publish the
