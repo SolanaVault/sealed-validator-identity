@@ -152,7 +152,7 @@ cmd_check(){ local new=$TMP/new old=$D/manifest l gone added nb mp c0 c1 bad=0 b
     if [ "$local_" = 1 ]; then echo "(--local: not telling svi; this run proves nothing)"
     # 0.3.6: `svi attested` now costs the passphrase - give it a REAL terminal (ssh -t), or age
     # finds no tty and the note can only be typed at the server console.
-    elif out=$($SSH -t -o ControlMaster=auto -o ControlPath="$CM" -o ControlPersist=60 -o BatchMode=yes \
+    elif out=$($SSH -tt -o ControlMaster=auto -o ControlPath="$CM" -o ControlPersist=60 -o BatchMode=yes \
                 "$host" "$(printf '%q ' sudo -n /usr/local/sbin/svi attested "$bid" "$(sha < "$old")")" 2>&1); then
       echo "told svi on $host: unseal will not ask again until its next reboot."
     else echo "(could not tell svi on $host - older svi, or the passphrase was refused. It will ask at unseal; answer that you checked.)"; fi

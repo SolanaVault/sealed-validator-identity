@@ -558,7 +558,8 @@ cmd_wipe(){ local names=("$@") n f rc=0 keep=" identity.json" tried=" " e k skip
   for f in "$SVI_RUN"/* "$SVI_RUN"/.*; do
     [ -e "$f" ] || continue
     e=${f##*/}
-    case "$e" in .|..|.attested*) continue ;; esac
+    case "$e" in .|..|.attested) continue ;; esac   # EXACT .attested (0.3.6): .attested.* is no
+                                                     # longer a cleaner-free namespace (see README)
     skip=0   # literal word compare, never a pattern: a plant named `*` must not match the whitelist
     for k in $keep; do [ "$k" = "$e" ] && skip=1; done
     for k in $tried; do [ "$k" = "$f" ] && skip=1; done
