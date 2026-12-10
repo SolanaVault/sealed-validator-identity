@@ -57,6 +57,29 @@ Be clear about this before relying on it:
   [Removing the plaintext](#removing-the-plaintext)). svi stops future exposure; it can't undo past
   exposure. `svi audit` finds the copies that are still visible as files.
 
+### What the 0.3.5 audit round left open
+
+The 0.3.5 audit round found one svi-side defect — a destroy that failed silently (fixed: `svi wipe`
+now shouts and exits nonzero, see the changelog) — and confirmed three residuals that no version will
+close from inside the OS. They are written down rather than sold as fixed:
+
+- **A root that arrives BEFORE vkt's first arm** can tamper with the tripwire's own memory for that
+  boot: the change-watch baseline, the state files under `/var/lib/vkt` including the `alive`/`clean`
+  liveness markers, and vkt's own files, all before it ever starts. Current vkt (0.4.1+) shouts when
+  its baseline goes missing or is recreated, and its own code plus the shared libraries it loads
+  joined the change baseline. That is the most a local tripwire can do about itself, and it is not
+  enough to be its own first-boot trust root. So: for production replicate the alerts off-box
+  (`VKT_ALERT_CMD` pointing at a collector you control, not the default `logger`), and treat a
+  "baseline missing/corrupt" alert like a breached host — from that machine's own point of view,
+  nothing happened.
+- **A root inside a private mount namespace** can bind-mount over its own private copy of `/run/svi`
+  and watch what lands there inside that namespace. svi's unseal types into that namespace only if
+  YOUR terminal is the hijacked one: the defense is operator-side and stays the rule — type the
+  passphrase only at a console or ssh session you started yourself.
+- **root can always read the local journal**, which is exactly the log svi and vkt expect you to
+  check when you suspect tampering. The attacker reads the same evidence and can delete it there.
+  Off-box alerts, again: the copy the attacker cannot reach is the one that counts.
+
 ## Commands
 
 ```
@@ -114,6 +137,12 @@ sudo svi unseal                                                  # your passphra
 sudo agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json
 sudo svi wipe
 ```
+
+`svi wipe` shreds each file and **verifies it is gone**. Since 0.3.5 a destroy that fails is loud: when
+neither `shred` nor `rm` could remove the file — which is what happens when `shred` could not record
+keytrust and vkt's belt then refuses the unlink — it prints `WARNING: could not destroy <path> -
+PLAINTEXT MAY REMAIN`, does not print `wiped:` for that name, and exits nonzero instead of failing that
+check in silence the way 0.3.4 did. Take that warning seriously: the plaintext is still in tmpfs.
 
 **With vkt:** give a maintenance command that needs the key its own rule (`exe /usr/bin/<command>`
 in `/etc/vkt/allow.d/`, the validator binaries have one already), or use `vkt disable` around the
@@ -367,6 +396,24 @@ machine it runs on (as root, through `sudo`) to try it out. That proves nothing 
 never use `--local` to decide whether to unseal.
 
 ## Changelog
+
+- **0.3.5** (a failed destroy stops being silent; audit round, no format changes):
+  - `shred_f` — the shred-with-rm-fallback that every RAM wipe and every cleanup trap goes through —
+    no longer comes back silent when **both** destroyers fail. That is not theoretical: `shred -u`
+    cannot unlink when it could not record keytrust (a full vkt change map, say) and the vkt belt
+    denies `rm`'s unlink for that same key, and 0.3.4 then said nothing — its cleanup traps ran
+    `shred_f >/dev/null 2>&1` and `wipe` ignored the result of its temp loop, so the plaintext master
+    or identity temp sat in tmpfs with only a generic vkt TAMPER line anywhere. Now `shred_f` itself
+    prints `svi: WARNING: could not destroy <path> - PLAINTEXT MAY REMAIN (check vkt alerts; wipe
+    manually after fixing)` and returns nonzero, so no call site can hide it: the cleanup traps keep
+    the flow alive with `|| true` but print it, and `wipe` never prints `wiped:` for a file it did not
+    remove, keeps wiping the rest, and exits nonzero;
+  - the residuals the round confirmed are documented instead of sanded off
+    ([What the 0.3.5 audit round left open](#what-the-035-audit-round-left-open)): a root arriving
+    before vkt's first arm can reach the tripwire's own baseline, liveness markers and files (so
+    replicate alerts off-box and treat a missing baseline like a breach), a root in a private mount
+    namespace can bind-mount over a private `/run/svi` (so type the passphrase only where you opened
+    the session), and root always reads the local journal.
 
 - **0.3.4** (the trust anchors stop being config values; no format changes):
   - the gate's own paths are hard-coded: the probe is `-x /usr/local/sbin/vkt`, the ctl socket is

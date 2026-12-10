@@ -16,6 +16,26 @@ What svi does and does not protect against is described in the README
 
 ## Hardening log
 
+- **0.3.5** (a failed destroy stops being silent; the audit round's residuals written down): `shred_f`
+  - shred with `rm` as the fallback, used by every RAM wipe and every cleanup trap - can fail at BOTH
+  steps for real: `shred -u` cannot unlink when it could not record keytrust (a full vkt change map,
+  say) and the vkt belt denies `rm`'s unlink for that key too. 0.3.4 swallowed exactly that (the
+  cleanup traps ran `shred_f >/dev/null 2>&1`, `wipe` ignored its temp loop's result), so a plaintext
+  master/identity temp could strand in tmpfs with only a generic vkt TAMPER line anywhere. `shred_f`
+  now prints `svi: WARNING: could not destroy <path> - PLAINTEXT MAY REMAIN (check vkt alerts; wipe
+  manually after fixing)` and returns nonzero, from inside the function, so no call site can silence
+  it: the cleanup traps keep going with `|| true` and still print it, and `wipe` does not print
+  `wiped:` for a file it failed to remove, keeps wiping the rest and exits nonzero. The round's three
+  residuals are documented in the README ("What the 0.3.5 audit round left open") instead of claimed
+  away: a root arriving BEFORE vkt's first arm can tamper with the tripwire's own memory for that boot
+  (the change baseline, the `alive`/`clean` liveness markers, vkt's own files pre-arm) - vkt now
+  shouts on a lost/recreated baseline and its own code and libraries joined that baseline, but a local
+  tripwire cannot be its own first-boot trust root, so replicate alerts off-box (`VKT_ALERT_CMD` to a
+  collector you control) and treat "baseline missing/corrupt" as a breached host; root inside a
+  private mount namespace can bind-mount over a private copy of `/run/svi`, and svi types into that
+  namespace only if the operator's own terminal is the hijacked one (type the passphrase only at a
+  console/ssh session you started); and root can always read the local journal, which is the oracle
+  you are asked to trust when checking for tampering - another reason alerts belong off-box too.
 - **0.3.4** (the trust anchors stop being config values; found in review of the boot window before
   vkt arms): the gate can no longer be pointed somewhere friendly - the probe
   (`-x /usr/local/sbin/vkt`), the ctl socket (`/run/vkt/ctl`) and the interpreter that judges the

@@ -279,6 +279,46 @@ cp "$DISK/conf.bak4" "$SVI_CONF"
 t   "absbin: no warning is left once the conf is clean" sh -c "! '$SVI' version 2>&1 | grep -q 'svi: WARNING'"
 rm -f "$RAM/svi/jailtok"
 
+# --- a destroy that fails must never come back silent (0.3.5). shred -u cannot unlink when it could
+# not record keytrust (vkt's change map full, say) and the vkt belt denies rm's unlink for the same
+# key, so BOTH destroyers can fail together - and 0.3.4 swallowed exactly that: its cleanup traps ran
+# shred_f >/dev/null 2>&1 and `wipe` never looked at the result of the temp loop, so a plaintext
+# master/identity temp stranded in tmpfs with no svi line anywhere. shred_f now shouts by itself, so
+# no call site may silence it, and wipe surfaces the failure per file.
+# The stubs fail the way that belt fails: exit nonzero, remove nothing. They sit in fakebin (where a
+# boot-window attacker plants PATH tools) but must ALSO be named as the tools themselves: svi asks
+# shred/rm at their absolute paths (absbin above, never PATH), so a PATH entry alone could never be
+# the destroyer svi calls. shred_f itself is sourced straight out of bin/svi (the KC() pattern).
+printf '#!/bin/sh\ntouch "%s/shred-stub-hit"\nexit 1\n' "$DISK" > "$DISK/fakebin/shred"
+printf '#!/bin/sh\ntouch "%s/rm-stub-hit"\nexit 1\n' "$DISK" > "$DISK/fakebin/rm"
+chmod 700 "$DISK/fakebin/shred" "$DISK/fakebin/rm"
+SFSHIM(){ local f=$1
+  ( eval "$(sed -n -e '/^warn(){/p' -e '/^shred_f(){/,/^  return 1; }$/p' "$SVI")"
+    PATH="$DISK/fakebin:$PATH"; export PATH
+    SHRED_BIN=$DISK/fakebin/shred RM_BIN=$DISK/fakebin/rm shred_f "$f" ); }
+echo 'topsecret-plaintext' > "$DISK/strand"
+tf "shred_f: shred AND rm both fail -> nothing removed, exit nonzero" SFSHIM "$DISK/strand"
+saw "  ... it says so out loud, naming the stranded file" "could not destroy $DISK/strand - PLAINTEXT MAY REMAIN"
+saw "  ... and what to do about it" "(check vkt alerts; wipe manually after fixing)"
+saw "  ... with svi's own WARNING prefix (warn(), taken from bin/svi too)" "svi: WARNING: could not destroy"
+t  "  ... both destroyers were the stubs: shred, and rm as the fallback" \
+   sh -c "[ -e '$DISK/strand' ] && [ -e '$DISK/shred-stub-hit' ] && [ -e '$DISK/rm-stub-hit' ]"
+t  "shred_f: a file that is not there is success, not a warning" SFSHIM "$DISK/never-existed"
+t  "the cleanup traps run shred_f UNSILENCED (only || true: the warning has to get out)" \
+   sh -c "! grep -E 'shred_f [^|&;]*/dev/null' '$SVI'"
+# the same double failure through the real CLI with the REAL shred and rm: a directory that may not
+# be written to answers the unlink with the same EACCES the belt gives a key shred could not record,
+# so both destroyers fail for real. wipe must claim nothing was wiped, shout about each file, and
+# come back nonzero (it still wipes what it can and never dies half-way).
+t  "wipe: shred and rm both fail -> no 'wiped:' claim, both files shouted, exit nonzero" \
+   sh -c "mkdir -p '$RAM/svi'; echo a > '$RAM/svi/ro-a'; echo b > '$RAM/svi/ro-b'; chmod 500 '$RAM/svi'; '$SVI' wipe ro-a ro-b >'$DISK/wipefail.out' 2>&1; rc=\$?; stayed=0; [ -e '$RAM/svi/ro-a' ] && [ -e '$RAM/svi/ro-b' ] && stayed=1; chmod 700 '$RAM/svi'; rm -f '$RAM/svi/ro-a' '$RAM/svi/ro-b'; [ \"\$rc\" != 0 ] && [ \"\$stayed\" = 1 ] && [ \"\$(grep -c 'could not destroy' '$DISK/wipefail.out')\" = 2 ] && ! grep -q 'wiped:' '$DISK/wipefail.out' && grep -q 'may still hold plaintext' '$DISK/wipefail.out'"
+t  "  ... each stranded file named, with the vkt pointer" \
+   sh -c "grep -q 'could not destroy $RAM/svi/ro-a - PLAINTEXT MAY REMAIN' '$DISK/wipefail.out' && grep -q 'could not destroy $RAM/svi/ro-b' '$DISK/wipefail.out' && grep -q 'check vkt alerts' '$DISK/wipefail.out'"
+t  "  ... and a plain wipe of a destroyable file still says 'wiped:' with no warning" \
+   sh -c "mkdir -p '$RAM/svi'; echo x > '$RAM/svi/oktok'; '$SVI' wipe oktok 2>&1 | grep -q 'wiped: oktok' && [ ! -e '$RAM/svi/oktok' ]"
+rm -f "$DISK/strand" "$DISK/shred-stub-hit" "$DISK/rm-stub-hit" "$DISK/wipefail.out" \
+      "$DISK/fakebin/shred" "$DISK/fakebin/rm" "$RAM/svi/ro-a" "$RAM/svi/ro-b" "$RAM/svi/oktok"
+
 # --- verify / passwd
 tc  age,ram "verify: all sealed files open" pty "$P" "$SVI" verify
 tc  age,ram,confwrite "passwd: change the passphrase" pty "$P,$P2,$P2,$P2" "$SVI" passwd
@@ -412,6 +452,20 @@ payload "{\"ok\": true, \"armed\": true, \"key_dirs\": \"$GRUN\"}"            # 
 ctl_start "$G/ctl" "$G/payload.json"
 tcf "" "gate(sub): reply without enforce is refused (0.3.3's rule kept)" \
   env SVI_CONF="$G/gate.conf" "$GATESVI" seal --secret tok "$GTOK"
+ctl_stop
+payload "{\"ok\": true, \"armed\": true, \"enforce\": true, \"key_dirs\": \"$GRUN\"}"   # fully good
+ctl_start "$G/ctl" "$G/payload.json"
+tp  "" "gate(sub): fully-good reply -> the gate is walked through (control for the next case)" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" seal --secret tok "$GTOK"
+ctl_stop
+# (0.3.5, review) a daemon can answer armed+enforcing AND report a key dir it REFUSED to mark (0.4.2
+# keyguard will not fanotify_mark a symlink/non-dir realm): its flags then guard a DIFFERENT inode
+# than the one SVI_RUN points at - unseal would publish plaintext the guard never sees. No trust.
+payload "{\"ok\": true, \"armed\": true, \"enforce\": true, \"key_dirs\": \"$GRUN\", \"unguarded\": [\"$GRUN\"]}"
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "gate(sub): armed daemon that reports a key dir UNMARKED (symlink realm) is refused" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" seal --secret tok "$GTOK"
+ts  "" "  ... the fail-closed message" "guard not armed"
 ctl_stop
 : > "$G/payload.json"                                                         # connect, never answer
 ctl_start "$G/ctl" "$G/payload.json"

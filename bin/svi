@@ -21,7 +21,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.4
+SVI_VERSION=0.3.5
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -271,7 +271,19 @@ prep_run(){ local why
   why=$(ram_ok "$SVI_RUN") || die "refusing: $why"
   [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$SVI_RUN"; }
 
-shred_f(){ [ -e "$1" ] || return 0; "${SHRED_BIN}" -u "$1" 2>/dev/null || "${RM_BIN}" -f "$1"; [ ! -e "$1" ]; }
+# shred, fall back to rm, and NEVER come back silent when both failed (0.3.5): shred -u cannot unlink
+# when it could not record keytrust (vkt's change map full, say) and the vkt belt then denies rm's
+# unlink for that key too - BOTH destroyers can fail at once, and 0.3.4 said nothing about it (its
+# cleanup traps silenced shred_f, and a failing `|| rm` list let set -e drop the flow before any
+# verdict). Then a plaintext master/identity temp is still sitting in tmpfs, which is exactly the
+# case silence hides, so the warning is printed HERE: no call site may silence the function. The
+# file's own existence is the only verdict; callers surface the nonzero (the cleanup traps keep the
+# flow alive with `|| true`, wipe keeps wiping the rest and returns it, remove_plain still dies).
+shred_f(){ [ -e "$1" ] || return 0
+  "${SHRED_BIN}" -u "$1" 2>/dev/null || "${RM_BIN}" -f "$1" 2>/dev/null || true
+  [ -e "$1" ] || return 0
+  warn "could not destroy $1 - PLAINTEXT MAY REMAIN (check vkt alerts; wipe manually after fixing)"
+  return 1; }
 check_pub(){ [ -z "$SVI_PUBKEY" ] || [ "$1" = "$SVI_PUBKEY" ]; }
 need_master(){ [ -f "$MASTER" ] || die "no master key at $MASTER (run: svi init)"
   [ -n "$SVI_RECIPIENT" ] || die "SVI_RECIPIENT is not set in $SVI_CONF (svi init writes it)"; }
@@ -347,6 +359,11 @@ if mode == "conf":
     sys.exit(0 if d.get("ok") and d.get("armed") else 1)
 if not (d.get("ok") and d.get("armed") and d.get("enforce")):
     sys.exit(1)
+if d.get("unguarded"):
+    # (0.3.5, review) a daemon may answer armed+enforced yet REPORT a key dir it refused to mark - a
+    # symlink or a non-dir realm (0.4.2 keyguard refuses to follow it). Its flags guard a DIFFERENT
+    # inode than the one we are about to write the plaintext into: that unseal would land unguarded.
+    sys.exit(1)
 kd = [os.path.normpath(x) for x in str(d.get("key_dirs") or "").split()]
 rn = os.path.normpath(run)
 # vkt marks the WHOLE subtree under each key dir, so a dir below a named one (SVI_RUN=/run/svi/data
@@ -388,8 +405,10 @@ MKEY=""
 open_master(){ [ -n "$MKEY" ] && return 0
   need_master; attest_gate; prep_run; temp_in_run MKEY master
   # OUTTMP: cmd_seal's unpublished $out.tmp - a wrong passphrase at this prompt must not leave
-  # it behind (the exclusive creation would then block every later seal of that name)
-  trap 'shred_f "$MKEY" >/dev/null 2>&1; [ -n "${TMPF:-}" ] && shred_f "$TMPF" >/dev/null 2>&1; \
+  # it behind (the exclusive creation would then block every later seal of that name). shred_f runs
+  # UNSILENCED (|| true, never >/dev/null): a master key it could not destroy is precisely the
+  # failure that has to reach the terminal; || true only keeps the trap running.
+  trap 'shred_f "$MKEY" || true; [ -n "${TMPF:-}" ] && { shred_f "$TMPF" || true; }; \
         [ -n "${OUTTMP:-}" ] && "${RM_BIN}" -f "$OUTTMP"; true' EXIT
   echo "passphrase for $MASTER:" >&2
   age -d "$MASTER" > "$MKEY" || die "wrong passphrase or damaged $MASTER"
@@ -406,7 +425,7 @@ cmd_init(){ local tmp rcp chk
   conf_guarded_die                           # init ALWAYS writes SVI_RECIPIENT: never a half-done install
   prep_run; "${INSTALL_BIN}" -d -m 700 "$SVI_DIR"
   temp_in_run tmp newmaster; TMPF=$tmp
-  trap 'shred_f "$TMPF" >/dev/null 2>&1; "${RM_BIN}" -f "$MASTER.tmp"; true' EXIT
+  trap 'shred_f "$TMPF" || true; "${RM_BIN}" -f "$MASTER.tmp"; true' EXIT
   age-keygen > "$tmp" 2>/dev/null; rcp=$(age-keygen -y "$tmp")
   echo "Choose the svi passphrase: 6+ random words or 20+ random characters. Anyone who copies the"
   echo "sealed files can try passphrases offline forever. Store it outside this server."
@@ -502,13 +521,17 @@ cmd_unseal(){ local names=("$@") n todo=()
   for n in "${names[@]}"; do unseal_one "$n"; done
   echo "(RAM only: gone on reboot or svi wipe)"; }
 
-cmd_wipe(){ local names=("$@") n f
+cmd_wipe(){ local names=("$@") n f rc=0
   [ ${#names[@]} -gt 0 ] || { mapfile -t names < <(sealed_names); [ -e "$SVI_RUN/identity.json" ] && names+=(identity); }
   for n in "${names[@]}"; do valid_name "$n"; [ "$n" = identity.json ] && n=identity; f=$(plain_of "$n")
-    [ -e "$f" ] || continue; shred_f "$f" || die "could not remove $f"; echo "wiped: $n"; done
+    # a file shred_f could not destroy is never called "wiped": shred_f shouted about it, wipe
+    # remembers the failure and goes on - one stranded secret must not leave the others in RAM
+    [ -e "$f" ] || continue
+    if shred_f "$f"; then echo "wiped: $n"; else rc=1; fi; done
   for f in "$SVI_RUN"/.unseal.* "$SVI_RUN"/.verify.* "$SVI_RUN"/.master.* "$SVI_RUN"/.chk.* "$SVI_RUN"/.newmaster.*; do
-    [ -e "$f" ] && shred_f "$f"; done
-  return 0; }
+    [ -e "$f" ] || continue; shred_f "$f" || rc=1; done
+  [ "$rc" = 0 ] || warn "one or more files could not be destroyed: $SVI_RUN may still hold plaintext"
+  return "$rc"; }
 
 # exit 0: identity unsealed, valid, in RAM; 3: identity not unsealed; 1: something is wrong
 cmd_status(){ local rc=0 pk why n f
