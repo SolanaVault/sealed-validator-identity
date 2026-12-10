@@ -21,7 +21,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.1
+SVI_VERSION=0.3.2
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -127,7 +127,7 @@ b58(){ local -a d=() ; local b c j z=0 lead=1 out=""
   for ((j = 0; j < z; j++)); do out+=1; done
   for ((j = ${#d[@]} - 1; j >= 0; j--)); do out+=${B58:d[j]:1}; done
   echo "$out"; }
-key_check(){ local f=$1 data sz v i esc="" spki got
+key_check(){ local f=$1 data="" sz v i esc="" spki got
   local -a n p
   [ -f "$f" ] || { echo "svi: $f: no such file" >&2; return 2; }
   sz=$("$STAT_BIN" -c %s "$f"); ((sz >= 129 && sz <= 2048)) || { echo "svi: $f: not a Solana keypair file" >&2; return 2; }
