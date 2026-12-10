@@ -9,19 +9,20 @@
 #   svi unseal [NAME...]                            passphrase once -> secrets in RAM (default: all)
 #   svi wipe [NAME...]                              shred RAM copies and verify (default: all)
 #   svi status                                      what is sealed/unsealed; exit 0 = identity unsealed
-#   svi wait [NAME] [--timeout S]                   block until NAME (default identity) is unsealed
+#   svi wait [NAME] [--timeout S]                   block until NAME is unsealed AND the guard is armed
+#                                                   (the validator's ExecStartPre: never boots on the key unguarded)
 #   svi verify                                      passphrase -> check every sealed file opens
 #   svi passwd                                      change the passphrase
 #   svi audit [--exclude DIR]... [PATH...]          find plaintext keypair files (default: /)
 #   svi path NAME / svi is-sealed NAME              for other tools: unsealed path / exit 0 if sealed
 #   svi pubkey                                      the unsealed identity's pubkey (for other tools)
-#   svi attested BOOT_ID [LIST_HASH]                for svi-attest: this boot was checked from outside
+#   svi attested BOOT_ID [LIST_HASH]                for svi-attest: this boot was checked from outside (costs the passphrase)
 #
 # Settings: /etc/svi/svi.conf (or SVI_CONF=FILE), see config/svi.conf.example.
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.5
+SVI_VERSION=0.3.6
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -397,13 +398,29 @@ cmd_attested(){ local bid=${1:-} h=${2:-}
   [[ "$bid" =~ ^[0-9a-f-]{32,36}$ ]] || die "usage: svi attested BOOT_ID [LIST_HASH]"
   [[ "$h" =~ ^[0-9a-f]{0,64}$ ]] || die "bad list hash"
   [ "${bid//-/}" = "$(boot_id | tr -d -)" ] || die "that check was of another boot ($bid), this is $(boot_id): check again"
+  # 0.3.6: the ANSWER costs the passphrase. The boot id is world-readable (/proc) and proves
+  # nothing, so until now `svi attested $(cat /proc/sys/kernel/random/boot_id)` from root DISARMED
+  # the reboot tripwire permanently and silently - the alarm this whole gate exists to ring. The
+  # same verifier that opens the keys is required now: open_master prompts at /dev/tty (a piped
+  # stdin never delivers a passphrase to age) and checks the answer against SVI_RECIPIENT. The
+  # boot-id check stays: attested still cannot pre- or post-date the note to another boot.
+  # attest_gate is skipped for THIS caller only (open_master's `noattest`): the note written here
+  # IS that gate's answer - asking "type: unchecked" inside attested would be circular, and
+  # SVI_ATTEST=require would refuse the very command that satisfies it. Root still cannot write
+  # $ATTESTED by hand while the guard is armed: the armed vkt refuses untrusted creates in the run
+  # realm, so closing the alarm now takes knowledge of the passphrase: a root that tampered
+  # pre-boot can no longer do it without a human typing it.
+  need age age-keygen shred                       # open_master: age -d, age-keygen -y; trap: shred_f
+  open_master noattest
   prep_run; printf '%s\nattested %s list %s\n' "$(boot_id)" "$(date -u +%FT%TZ)" "${h:-?}" > "$ATTESTED"
   echo "svi: noted: this boot was checked from outside (svi-attest); unseal will not ask until the next reboot"; }
 
-# master key: decrypt into RAM once per command (one passphrase prompt), shred on exit
+# master key: decrypt into RAM once per command (one passphrase prompt), shred on exit.
+# `noattest` (cmd_attested only, see there): this flow IS the attest gate's answer, so it opens the
+# master without running attest_gate; every other caller passes nothing and gets the gate.
 MKEY=""
 open_master(){ [ -n "$MKEY" ] && return 0
-  need_master; attest_gate; prep_run; temp_in_run MKEY master
+  need_master; [ "${1:-}" = noattest ] || attest_gate; prep_run; temp_in_run MKEY master
   # OUTTMP: cmd_seal's unpublished $out.tmp - a wrong passphrase at this prompt must not leave
   # it behind (the exclusive creation would then block every later seal of that name). shred_f runs
   # UNSILENCED (|| true, never >/dev/null): a master key it could not destroy is precisely the
@@ -521,15 +538,32 @@ cmd_unseal(){ local names=("$@") n todo=()
   for n in "${names[@]}"; do unseal_one "$n"; done
   echo "(RAM only: gone on reboot or svi wipe)"; }
 
-cmd_wipe(){ local names=("$@") n f rc=0
+cmd_wipe(){ local names=("$@") n f rc=0 keep=" identity.json" tried=" " e k skip
   [ ${#names[@]} -gt 0 ] || { mapfile -t names < <(sealed_names); [ -e "$SVI_RUN/identity.json" ] && names+=(identity); }
   for n in "${names[@]}"; do valid_name "$n"; [ "$n" = identity.json ] && n=identity; f=$(plain_of "$n")
+    tried="$tried$f "
     # a file shred_f could not destroy is never called "wiped": shred_f shouted about it, wipe
     # remembers the failure and goes on - one stranded secret must not leave the others in RAM
     [ -e "$f" ] || continue
     if shred_f "$f"; then echo "wiped: $n"; else rc=1; fi; done
-  for f in "$SVI_RUN"/.unseal.* "$SVI_RUN"/.verify.* "$SVI_RUN"/.master.* "$SVI_RUN"/.chk.* "$SVI_RUN"/.newmaster.*; do
-    [ -e "$f" ] || continue; shred_f "$f" || rc=1; done
+  # 0.3.6 sweep: EVERYTHING in $SVI_RUN is destroyed, not only the five known temp prefixes. A
+  # rename makes those prefixes a lie - the keydot same-dir rename of a sanctioned source left an
+  # ordinary root's plaintext behind as `.keep`, and `svi wipe` 0.3.5 walked past it. The whitelist
+  # is by NAME and nothing else: the real secrets' names (the sealed names + the identity's file)
+  # so `svi wipe <one>` never sweeps the other secrets away, and the attest note (.attested*).
+  # Everything else in the run dir is an attacker's plant or a stranded temp and goes through
+  # shred_f - loud on failure like everywhere else. Files the name loop above already tried are not
+  # attempted twice (stranded files were shouted about once).
+  for n in $(sealed_names); do f=$(plain_of "$n"); keep="$keep ${f##*/}"; done
+  for f in "$SVI_RUN"/* "$SVI_RUN"/.*; do
+    [ -e "$f" ] || continue
+    e=${f##*/}
+    case "$e" in .|..|.attested*) continue ;; esac
+    skip=0   # literal word compare, never a pattern: a plant named `*` must not match the whitelist
+    for k in $keep; do [ "$k" = "$e" ] && skip=1; done
+    for k in $tried; do [ "$k" = "$f" ] && skip=1; done
+    ((skip)) || { shred_f "$f" || rc=1; }
+  done
   [ "$rc" = 0 ] || warn "one or more files could not be destroyed: $SVI_RUN may still hold plaintext"
   return "$rc"; }
 
@@ -549,15 +583,42 @@ cmd_status(){ local rc=0 pk why n f
   else [ "$rc" = 0 ] && rc=3; fi
   return "$rc"; }
 
-cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk=""
+# 0.3.6: `wait` is the validator's ExecStartPre, so it must not let the validator boot while
+# nothing watches the key. It checked NO guard state before: a dead or off guard still released the
+# validator on the key, and `svi wait` ran unauthenticated - its per-second loop was an
+# unseal-timing oracle for anyone. It now passes the SAME ctl_status gate unseal passes (ok &&
+# armed && enforce, no unguarded realm reported, SVI_RUN among the key_dirs the daemon names it
+# guards - fail-closed on no socket, no listener, timeout or garbage), asked INSIDE the retry loop:
+# while the gate is closed the validator is refused (clear stderr line below) and wait keeps
+# waiting like it waits for the key, honoring --timeout. That refusal is correct, not an
+# inconvenience to code around: a validator restart while vkt is down (maintenance) must wait for
+# the operator, not start unguarded. The two skip channels behave exactly like guard_gate's: no vkt
+# installed -> nothing to demand; SVI_ALLOW_NO_VKT=1 (config file only) -> said out loud, once. No
+# key material is printed on any path; the pubkey in the final line is public.
+cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk="" gated=1 gk=0
   while [ $# -gt 0 ]; do case "$1" in --timeout) timeout=${2:?}; shift 2 ;; *) name=$1; valid_name "$name"
         [ "$name" = identity.json ] && name=identity; shift ;; esac; done
   f=$(plain_of "$name"); t0=$(date +%s)
-  until [ -e "$f" ] && { [ "$name" != identity ] || { pk=$(key_check "$f" 2>/dev/null) && check_pub "$pk"; }; }; do
-    ((n % 60 == 0)) && echo "svi: waiting for '$name' to be unsealed at $f (run: svi unseal)" >&2
+  if [ "$SVI_ALLOW_NO_VKT" = 1 ]; then warn "SVI_ALLOW_NO_VKT=1 in $SVI_CONF: going on without a checked guard"; gated=0
+  elif [ ! -x /usr/local/sbin/vkt ]; then gated=0; fi
+  while :; do
+    # released only when BOTH hold: the key is there and valid, and the guard says it guards it
+    # (the gate is asked only once the key exists - no socket chatter while waiting for the human)
+    gk=0
+    if [ -e "$f" ] && { [ "$name" != identity ] || { pk=$(key_check "$f" 2>/dev/null) && check_pub "$pk"; }; }; then
+      [ "$gated" = 0 ] && break
+      wait_guard_ok && break
+      gk=1
+    fi
+    ((n % 60 == 0)) && { if [ "$gk" = 1 ]; then
+        echo "svi wait: refusing to start the validator while the guard is not armed/enforced (vkt is dead, off, or reporting an unguarded realm) - after maintenance start vkt, or run under a window" >&2
+      else echo "svi: waiting for '$name' to be unsealed at $f (run: svi unseal)" >&2; fi; }
     ((timeout > 0 && $(date +%s) - t0 >= timeout)) && die "timed out after ${timeout}s"
     sleep 1; n=$((n + 1)); done
   echo "svi: $name is unsealed${pk:+ ($pk)}"; }
+# the gate itself, asked each round; ctl_status's rc-2 line is the daemon talking about key_dirs,
+# not operator guidance for a wait loop - the refuse line above says it, so the query runs quiet
+wait_guard_ok(){ ctl_status gate /run/vkt/ctl "$SVI_RUN" 2>/dev/null; }
 
 cmd_verify(){ local n src
   # verify is a passphrase moment too: it opens the master and writes .verify.* temps

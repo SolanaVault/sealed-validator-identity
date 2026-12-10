@@ -89,10 +89,10 @@ svi seal --secret NAME FILE [--remove-plaintext] seal another secret, e.g. a pro
 svi unseal [NAME...]                             passphrase once -> secrets in RAM (default: all)
 svi wipe [NAME...]                               shred RAM copies and verify (default: all)
 svi status                                       what is sealed/unsealed; exit 0 = identity unsealed
-svi wait [NAME] [--timeout S]                    block until NAME (default identity) is unsealed
+svi wait [NAME] [--timeout S]                    block until NAME (default identity) is unsealed AND the guard is armed (0.3.6)
 svi verify                                       passphrase -> check every sealed file opens
 svi passwd                                       change the passphrase
-svi attested BOOT_ID [LIST_HASH]                 for svi-attest: this boot was checked from outside
+svi attested BOOT_ID [LIST_HASH]                 for svi-attest: this boot was checked from outside (0.3.6: costs the passphrase)
 svi audit [--exclude DIR]... [PATH...]           find plaintext keypair files (default: /)
 svi pubkey                                       the unsealed identity's pubkey (for other tools)
 ```
@@ -217,7 +217,12 @@ compares:
   means something else mounted the disk, such as a rescue system.
 
 If everything matches, `svi-attest` tells svi (`svi attested`), and unseal goes ahead without asking
-until the next reboot. Otherwise it lists the differences and says **do not unseal**. Differences you
+until the next reboot. Since 0.3.6 closing that alarm **costs the passphrase**: the boot id
+`svi attested` checks is a public `/proc` file and proves nothing, so until then any root could
+silently disarm it in one command (`svi attested $(cat /proc/sys/kernel/random/boot_id)`) — now the
+answer needs the same tty passphrase as unseal, and a root that tampered pre-boot can no longer
+close the alarm without a human typing the passphrase. Otherwise it lists the differences and says
+**do not unseal**. Differences you
 caused yourself (package updates, a new Firedancer release, a config change) are expected: look at
 them, then `svi-attest record HOST` again. Record again after every change you make, so a check
 after an unexpected reboot shows only what you didn't do.
@@ -310,7 +315,10 @@ sudo systemctl daemon-reload
 ```
 
 After a reboot the service waits (logging "waiting for the identity to be unsealed") until you run
-`svi unseal`, then starts.
+`svi unseal`, then starts. Since 0.3.6 `svi wait` asks the guard too — the same ctl check
+`unseal` passes — and refuses to start the validator while it is dead, off, or reporting an
+unguarded realm: a restart while vkt is down (maintenance) waits for you to start vkt again (or
+run under a window), it does not boot the validator on the key unguarded.
 
 ### With on-demand-standby (ods)
 
@@ -396,6 +404,31 @@ machine it runs on (as root, through `sudo`) to try it out. That proves nothing 
 never use `--local` to decide whether to unseal.
 
 ## Changelog
+
+- **0.3.6** (the tripwire stops being free to close; the validator stops booting unguarded; no
+  format changes):
+  - `svi attested` now **costs the passphrase**. The boot id it checks is a world-readable `/proc`
+    file and proves nothing, so the answer command was the tripwire's blind spot: any root could
+    permanently and silently disarm the reboot alarm for the whole boot with
+    `svi attested $(cat /proc/sys/kernel/random/boot_id)`. It now goes through the same verifier
+    unseal uses (age prompting at `/dev/tty`, the answer checked against `SVI_RECIPIENT`; a piped
+    stdin never delivers a passphrase), and the boot-id check stays. The question itself was always
+    a human gate, not proof — but closing the alarm now takes knowledge of the passphrase, so a
+    root that tampered pre-boot can no longer do it without a human typing it;
+  - `svi wait` (the validator's `ExecStartPre`) now passes the **same ctl gate `unseal` passes**:
+    ok+armed+enforce, the daemon reporting no unguarded realm, and `key_dirs` naming `SVI_RUN` —
+    fail-closed like the guard gate. Before, it checked no guard state at all: a dead or off vkt
+    still released the validator on the key, and `svi wait` itself, runnable by anyone, was an
+    unseal-timing oracle. While the gate is closed the validator is refused (a clear stderr line
+    says what to do after maintenance) and wait keeps waiting the way it waits for the key,
+    honoring `--timeout`: a validator restart while vkt is down waits for the operator instead of
+    booting unguarded. The identity's pubkey line stays (it is public; no key material is printed);
+  - `svi wipe` sweeps **everything** in `SVI_RUN`, not only the five known temp prefixes — a
+    renamed dot-temp survived the 0.3.5 walk (a keydot-style same-dir rename of a sanctioned source
+    is ordinary-root work, leaving the plaintext behind as `.keep`). The whitelist is by name and
+    nothing else: the real secrets' names (so an explicit `svi wipe NAME` never sweeps the other
+    secrets away) and the attest note (`.attested*`); everything else goes through `shred_f` — loud
+    when it cannot destroy, the rule 0.3.5 made every destroy follow.
 
 - **0.3.5** (a failed destroy stops being silent; audit round, no format changes):
   - `shred_f` — the shred-with-rm-fallback that every RAM wipe and every cleanup trap goes through —

@@ -16,6 +16,23 @@ What svi does and does not protect against is described in the README
 
 ## Hardening log
 
+- **0.3.6** (the tripwire stops being free to close, and the validator stops booting unguarded —
+  all three are compromised-root cases): `svi attested` — the ANSWER to the reboot check — was
+  unauthenticated, and the boot id it verifies is a public `/proc` file: one
+  `svi attested $(cat /proc/sys/kernel/random/boot_id)` from root permanently and silently disarmed
+  the reboot tripwire for that boot. It now requires the passphrase (the same age-at-`/dev/tty`
+  verifier unseal uses, checked against `SVI_RECIPIENT`; a piped stdin never delivers one; the
+  boot-id check is kept), so closing the alarm takes a human at the keyboard — a root that tampered
+  pre-boot can no longer do it silently; `svi wait`, the validator's `ExecStartPre`, checked no
+  guard state at all: a dead/unarmed guard still started the validator on the key and `svi wait`
+  was a free unseal-timing oracle. It now passes the same ctl gate `unseal` passes (ok+armed+enforce,
+  no unguarded realm reported, `SVI_RUN` among the daemon's `key_dirs`; fail-closed) inside its
+  retry loop, honoring `--timeout` — a restart while vkt is down waits for the operator instead of
+  booting unguarded; and `svi wipe` swept only the five known temp prefixes, so a dot-temp renamed
+  off them (ordinary root via a same-dir rename of a sanctioned source) survived with its plaintext
+  — it now sweeps EVERY entry of `SVI_RUN` except the real secrets' names (so an explicit
+  `svi wipe NAME` never touches the other secrets) and the attest note, everything else through
+  `shred_f`, loud on failure as 0.3.5 requires.
 - **0.3.5** (a failed destroy stops being silent; the audit round's residuals written down): `shred_f`
   - shred with `rm` as the fallback, used by every RAM wipe and every cleanup trap - can fail at BOTH
   steps for real: `shred -u` cannot unlink when it could not record keytrust (a full vkt change map,

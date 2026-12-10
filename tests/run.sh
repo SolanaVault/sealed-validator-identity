@@ -327,6 +327,32 @@ t  "  ... and a plain wipe of a destroyable file still says 'wiped:' with no war
 rm -f "$DISK/strand" "$DISK/shred-stub-hit" "$DISK/rm-stub-hit" "$DISK/wipefail.out" \
       "$DISK/fakebin/shred" "$DISK/fakebin/rm" "$RAM/svi/ro-a" "$RAM/svi/ro-b" "$RAM/svi/oktok"
 
+# --- `svi wipe` sweeps the WHOLE run dir (0.3.6). 0.3.5 shredded only the five known temp
+# prefixes, so a dot-temp renamed off those names (a keydot-style same-dir rename of a sanctioned
+# source is ordinary-root work) survived `svi wipe` with its plaintext. Everything in $SVI_RUN now
+# goes through shred_f except the real secrets' NAMES (a whitelist, so `svi wipe <one>` never
+# sweeps the other secrets away) and the attest note (.attested*); a plant whose name is `*` must
+# not pattern-match its way onto the whitelist, and a stranded plant is shouted about once.
+# (self-contained like every cap-less case here: the sealed name is fabricated, since on a box
+# without age nothing sealed exists at all - sealed_names reads only file names, never contents)
+t  "wipe sweep: a planted .keep dies, a real sealed name's file survives, exit 0" \
+   sh -c "mkdir -p '$RAM/svi' '$DISK/sealed'; touch '$DISK/sealed/sweeptok.age'; echo planted-plaintext > '$RAM/svi/.keep'; echo real > '$RAM/svi/sweeptok'; '$SVI' wipe identity >'$DISK/sweep.out' 2>&1; rc=\$?; gone=1; kept=0; [ ! -e '$RAM/svi/.keep' ] && gone=0; [ -e '$RAM/svi/sweeptok' ] && kept=1; rm -f '$RAM/svi/.keep' '$RAM/svi/sweeptok' '$DISK/sealed/sweeptok.age'; [ \"\$rc\" = 0 ] && [ \"\$gone\" = 0 ] && [ \"\$kept\" = 1 ]"
+t  "wipe sweep: the known temp prefixes still die" \
+   sh -c "mkdir -p '$RAM/svi'; echo x > '$RAM/svi/.unseal.4242.aaaaaaaa'; echo y > '$RAM/svi/.master.4242.bbbbbbbb'; '$SVI' wipe >/dev/null 2>&1; [ ! -e '$RAM/svi/.unseal.4242.aaaaaaaa' ] && [ ! -e '$RAM/svi/.master.4242.bbbbbbbb' ]"
+printf '%s\nattested now\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$RAM/svi/.attested"
+echo z > "$RAM/svi/.not-the-note"
+t  "wipe sweep: the attest note survives a wipe-all, other dot-files die" \
+   sh -c "'$SVI' wipe >/dev/null 2>&1; [ -e '$RAM/svi/.attested' ] && [ ! -e '$RAM/svi/.not-the-note' ]"
+rm -f "$RAM/svi/.attested" "$RAM/svi/.not-the-note"
+# the same EACCES prop as the 0.3.5 double-failure case above: impossible to stage as root (root
+# ignores dir permissions), so it is honestly skipped there - the kernel-belt version lives in vkt.
+if [ "$(id -u)" = 0 ]; then
+  ok "wipe sweep: a stranded plant is shouted about, wipe exits nonzero [root: EACCES prop impossible - skipped]"
+else
+t  "wipe sweep: an undeleteable plant is named loudly and wipe exits nonzero" \
+   sh -c "mkdir -p '$RAM/svi'; echo planted > '$RAM/svi/.keepstranded'; chmod 500 '$RAM/svi'; '$SVI' wipe identity >'$DISK/sweepfail.out' 2>&1; rc=\$?; stayed=0; [ -e '$RAM/svi/.keepstranded' ] && stayed=1; chmod 700 '$RAM/svi'; rm -f '$RAM/svi/.keepstranded'; [ \"\$rc\" != 0 ] && [ \"\$stayed\" = 1 ] && [ \"\$(grep -c 'could not destroy' '$DISK/sweepfail.out')\" = 1 ] && grep -q 'could not destroy $RAM/svi/.keepstranded - PLAINTEXT MAY REMAIN' '$DISK/sweepfail.out' && grep -q 'may still hold plaintext' '$DISK/sweepfail.out'"
+fi
+
 # --- verify / passwd
 tc  age,ram "verify: all sealed files open" pty "$P" "$SVI" verify
 tc  age,ram,confwrite "passwd: change the passphrase" pty "$P,$P2,$P2,$P2" "$SVI" passwd
@@ -368,9 +394,18 @@ attest require
 tcf age,ram "attest=require: no check this boot -> refused" pty "$P2" "$SVI" unseal identity
 ts  age,ram "  ... says what to run" "svi-attest check"
 ts  age,ram "  ... before asking for the passphrase" "pty answered 0"
-tf  "attested: a check of another boot is refused" "$SVI" attested 00000000-0000-0000-0000-000000000000
+tf  "attested: a check of another boot is refused (before any prompt)" "$SVI" attested 00000000-0000-0000-0000-000000000000
 tf  "attested: garbage is refused" "$SVI" attested 'x; touch /tmp/pwned'
-tc  ram "attested: this boot" "$SVI" attested "$BID" "$(printf %064d 7)"
+# 0.3.6: the ANSWER costs the passphrase. The boot id is public (/proc), so until now
+# `svi attested $(cat /proc/sys/kernel/random/boot_id)` from root silently DISARMED the reboot
+# tripwire for the whole boot. Same verifier as unseal now: age on the tty, checked against
+# SVI_RECIPIENT (attest_gate itself is skipped for attested - the note it writes IS that gate's
+# answer; these fixtures use the passphrase and skip honestly where age is missing).
+tcf age,ram "attested: no terminal -> no passphrase -> the alarm is not disarmed" sh -c "setsid '$SVI' attested '$BID' < /dev/null"
+tcf age,ram "attested: wrong passphrase cannot disarm the tripwire" pty "wrong passphrase" "$SVI" attested "$BID" "$(printf %064d 7)"
+tc  age,ram "  ... the note is NOT written, so unseal still asks" sh -c "[ ! -e '$RAM/svi/.attested' ]"
+tc  age,ram "attested: this boot (with the right passphrase)" pty "$P2" "$SVI" attested "$BID" "$(printf %064d 7)"
+ts  age,ram "  ... the passphrase was asked exactly once" "\[pty answered 1\]"
 tc  age,ram "  ... unseal then goes ahead" pty "$P2" "$SVI" unseal identity
 "$SVI" wipe >/dev/null
 rm -f "$RAM/svi/.attested"
@@ -519,6 +554,52 @@ tp  "" "preflight(sub): a later seal (SVI_PUBKEY set) gets past the gate under t
 tp  "" "preflight(sub): ... and sealing the identity itself, so no config write is due" \
   env SVI_CONF="$G/pubkey.conf" "$GATESVI" seal "$SEALKEY"
 ctl_stop
+
+# ---- `svi wait` (0.3.6): it is the validator's ExecStartPre, so it must NOT release the validator
+# while nothing watches the key. It now passes the SAME ctl_status gate unseal passes, asked inside
+# the retry loop: while the gate is closed the validator is refused and wait keeps waiting like for
+# the key, honoring --timeout (a restart while vkt is down for maintenance waits for the operator
+# instead of booting unguarded). What is waited for here is a SECRET NAME without key material -
+# wait itself never touches the key path, and no path prints key material (the identity's pubkey
+# line is public).
+WAITTOK=$GRUN/waittok; echo "wait-token-$RANDOM" > "$WAITTOK"
+GOOD
+ctl_start "$G/ctl" "$G/payload.json"
+t  "wait(sub): armed+enforcing guard that guards SVI_RUN -> returns at once" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait waittok --timeout 10
+ts "" "  ... the 'unsealed' line (public token name, no key material)" "waittok is unsealed"
+ctl_stop
+payload "{\"ok\": false, \"armed\": false, \"enforce\": true, \"key_dirs\": \"$GRUN\"}"      # dead/off guard
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "wait(sub): guard answers not-armed -> the validator is NOT released" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait waittok --timeout 2
+ts "" "  ... the operator is told why and what to do" "svi wait: refusing to start the validator while the guard is not armed/enforced"
+ts "" "  ... and --timeout bounds the guard-wait like the key-wait" "timed out after 2s"
+ctl_stop
+payload "{\"ok\": true, \"armed\": true, \"enforce\": true, \"key_dirs\": \"$GRUN\", \"unguarded\": [\"$GRUN\"]}"
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "wait(sub): guard reports its realm UNMARKED -> the validator is NOT released" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait waittok --timeout 2
+ts "" "  ... the refuse line" "svi wait: refusing to start the validator"
+ctl_stop
+payload "{\"ok\": true, \"armed\": true, \"enforce\": true, \"key_dirs\": \"/run/other /run/svi\"}"
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "wait(sub): guard that does not guard SVI_RUN -> the validator is NOT released" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait waittok --timeout 2
+ctl_stop
+: > "$G/payload.json"                                                              # socket present, silent
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "wait(sub): guard present, ctl silent -> fail closed, the validator is NOT released" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait waittok --timeout 2
+ctl_stop
+GOOD
+ctl_start "$G/ctl" "$G/payload.json"
+tcf "" "wait(sub): guard armed but the name is not unsealed -> the classic key-wait, times out" \
+  env SVI_CONF="$G/gate.conf" "$GATESVI" wait nosuchtok --timeout 2
+ts "" "  ... its waiting line is kept" "waiting for 'nosuchtok' to be unsealed"
+ctl_stop
+tp novkt "wait(box): no guard installed -> the skip channel behaves like unseal's: wait just waits" \
+  env SVI_CONF="$G/gate.conf" "$SVI" wait waittok --timeout 10
 
 # ---- the shipped script, with no guard installed: the gate skips itself and never touches a socket
 # (honoring the removed knobs would have it consult the conf's silent one, wait 3s and refuse)
