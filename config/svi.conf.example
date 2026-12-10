@@ -9,7 +9,9 @@ SVI_PUBKEY=
 # Sealed files and master.age (disk). Keep a copy of this directory off the server.
 SVI_DIR=/etc/svi
 
-# Unsealed files. Must be on tmpfs/ramfs (/run is, on systemd).
+# Unsealed files. Must be on tmpfs/ramfs (/run is, on systemd). It also has to be one of vkt's
+# VKT_KEY_DIRS: the gate asks the daemon which dirs it guards and refuses to write the key anywhere
+# else, so moving this out from under the guard closes the gate instead of escaping it.
 SVI_RUN=/run/svi
 
 # Owner of the unsealed files: root for ods and most Firedancer setups, the validator user
@@ -21,28 +23,47 @@ SVI_OWNER=root
 # require: refuse without a check; off: never ask.
 SVI_ATTEST=ask
 
-# Optional: absolute path of the openssl for svi's own keypair checks (it derives the identity's
-# public key; the seed reaches it on a pipe, so svi never looks openssl up in PATH - and the rest
-# of that pipe, env/od/tr, runs at fixed absolute paths too, all locked/pinned by vkt). The config
-# is trusted (mode 600, locked by vkt); a relative path is ignored. Empty = the first of
-# /usr/bin/openssl, /usr/local/bin/openssl. This setting does NOT reach lib/svi_key.py (the audit
-# / test helper, which never runs on the key path): give it --openssl PATH on its command line.
+# Optional: openssl for svi's own keypair checks (it derives the identity's public key; the seed
+# reaches it on a pipe, so svi never looks openssl up in PATH - and the rest of that pipe, env/od/tr,
+# runs at fixed absolute paths too, all locked/pinned by vkt). Since 0.3.4 it is JAILED: only
+# /usr/bin/openssl and /usr/local/bin/openssl are accepted, anything else is refused with a warning
+# and the fixed path is used - this is the one program that sees the raw seed and opens no key file,
+# so vkt's fanotify never judges it and its path is nothing but trust. The config is trusted (mode
+# 600, locked by vkt); a relative path was always a typo, never a PATH lookup. Empty = the first of
+# /usr/bin/openssl, /usr/local/bin/openssl. This setting does NOT reach lib/svi_key.py (the audit /
+# test helper, which never runs on the key path): give it --openssl PATH on its command line.
 SVI_OPENSSL=
 
-# svi unseal/passwd/init/verify go on only under an armed guard: if a vkt binary is installed,
-# svi queries vkt's daemon DIRECTLY on its ctl socket (the `vkt status` CLI prints human text, so
-# it is not run) and requires the answer to say ok + armed + enforcing before it asks for a
-# passphrase. ANY failure closes the gate: no socket file, daemon not listening, timeout,
-# garbage. 1 here = allow it anyway (guard missing, disarmed or only reporting). Honored from
-# THIS file ONLY - the environment is stripped and never consulted, so nobody but whoever can
-# write this mode-600 file can turn the gate off. Boxes with no vkt installed at all always go
-# on (nothing to ask).
+# Same rule (DIAGNOSTIC, config file only, never the environment) for the tools on the secret path:
+# mv/readlink/install/findmnt/swapon/rm/cat/shred, each named by its own key below. A value is
+# accepted only as <fixed dir>/<the tool itself>, <fixed dir> being /usr/bin, /usr/sbin,
+# /usr/local/bin or /usr/local/sbin - a wrong basename, a path outside those dirs or one that is not
+# executable is refused out loud and the tool is resolved from the fixed dirs anyway. Empty = do that
+# directly. PATH is never consulted for these (0.3.3 ended its resolution with `command -v`).
+# Leave them alone unless you know why: uncomment ONE, e.g. SVI_SHRED=/usr/bin/shred
+#SVI_MV=
+#SVI_READLINK=
+#SVI_INSTALL=
+#SVI_FINDMNT=
+#SVI_SWAPON=
+#SVI_RM=
+#SVI_CAT=
+#SVI_SHRED=
+
+# svi seal/unseal/passwd/init/verify go on only under an armed guard: if a vkt binary is installed,
+# svi queries vkt's daemon DIRECTLY on its ctl socket (the `vkt status` CLI prints human text, so it
+# is not run) and requires the answer to say ok + armed + enforcing AND to name SVI_RUN among the
+# key_dirs it guards before it touches a key. ANY failure closes the gate: no socket file, daemon
+# not listening, timeout, garbage. 1 here = allow it anyway (guard missing, disarmed or only
+# reporting). Honored from THIS file ONLY - the environment is stripped and never consulted, so
+# nobody but whoever can write this mode-600 file can turn the gate off. Boxes with no vkt installed
+# at all always go on (nothing to ask).
 SVI_ALLOW_NO_VKT=0
 
-# DIAGNOSTIC only (like everything here: config file, never the environment). Shift the guard
-# probe when vkt does not live at the standard paths or the socket needs moving for a test:
-# SVI_VKT_BIN = the one file whose existence means "a guard is installed" (empty = try
-# /usr/local/sbin/vkt, then /usr/bin/vkt). svi only checks that it exists; it never runs it.
-# SVI_VKT_CTL = the unix socket the armed check connects to (empty = /run/vkt/ctl).
-SVI_VKT_BIN=
-SVI_VKT_CTL=
+# WHERE THE GUARD LIVES IS NOT A SETTING (0.3.4). There used to be SVI_VKT_BIN and SVI_VKT_CTL here
+# to shift the probe binary and the ctl socket for diagnostics. They are gone, and setting them does
+# nothing: /usr/local/sbin/vkt (whose existence alone means "a guard is installed"; svi never runs
+# it) and /run/vkt/ctl are fixed inside svi, next to the /usr/bin/python3 that judges the reply. A
+# conf that could name them could name a friendly probe and its own listener, and every answer would
+# have come from the attacker - which is exactly the window (a box rooted before vkt arms) the gate
+# exists to cover. Nothing is asked of the daemon that this file can point somewhere else.

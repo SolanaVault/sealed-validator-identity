@@ -45,6 +45,12 @@ Be clear about this before relying on it:
   svi asks whether you checked the server first, and `svi-attest` does that check from your own
   machine ([After a reboot](#after-a-reboot-check-before-you-unseal-svi-attest)). Without Secure
   Boot and a TPM no check can prove a server is unchanged; it can make an unnoticed change hard.
+- **A root that arrived before vkt armed.** Whoever roots the box BEFORE vkt arms and never touches
+  anything after can present a poisoned conf: the file that says where the keys go and which programs
+  to run. Since 0.3.4 that file says neither any more — the guard's probe and its ctl socket are fixed
+  inside `svi`, and the gate refuses to write a key outside the dirs the daemon says it guards.
+  vkt's cross-boot watch baseline reports swaps of the very binaries svi trusts (`age`, `python3`,
+  ...). The last human anchor stays: compare the printed pubkey with your ticket.
 - **A weak passphrase.** A stolen sealed file can be attacked offline with unlimited guesses. Use
   6+ random words or 20+ random characters, and keep the passphrase off the server.
 - **Copies you already made.** A plaintext key that has been on a disk may survive deletion (see
@@ -113,11 +119,19 @@ sudo svi wipe
 in `/etc/vkt/allow.d/`, the validator binaries have one already), or use `vkt disable` around the
 rare operation. vkt's `svi` preset allows only svi itself and the helpers svi starts directly (age,
 age-keygen, shred, cmp) — nothing can launder svi's key access into another command anymore.
-Since 0.3.3 the moments that type the passphrase (`unseal`, `passwd`, `init`, `verify`) also refuse
-to run when a vkt binary is installed but its daemon does not answer `ok`+`armed`+`enforce` on its
-ctl socket (`/run/vkt/ctl`, queried directly — the human-text `vkt status` CLI is not trusted and
-not run; anything but that JSON closes the gate) — `SVI_ALLOW_NO_VKT=1` in `/etc/svi/svi.conf`
-(file only, never the environment) is the override.
+Since 0.3.3 the moments that touch keys — typing the passphrase (`unseal`, `passwd`, `init`,
+`verify`) and since 0.3.4 also `seal`, whose `--remove-plaintext` opens the master and whose identity
+check puts the raw seed on a pipe — refuse to run when a vkt binary is installed but its daemon does
+not answer `ok`+`armed`+`enforce` on its ctl socket (`/run/vkt/ctl`, queried directly — the human-text
+`vkt status` CLI is not trusted and not run; anything but that JSON closes the gate), and the reply
+must also name `SVI_RUN` among the `key_dirs` the daemon says it guards, so a key can never be
+written somewhere the armed guard is not watching. Where the guard lives is not a setting: the probe
+(`-x /usr/local/sbin/vkt`) and the socket are hard-coded in `svi` itself, as is the interpreter that
+judges the answer (`/usr/bin/python3`). `SVI_ALLOW_NO_VKT=1` in `/etc/svi/svi.conf` (file only, never
+the environment) is the override. One consequence to know: the flows that would write `/etc/svi/svi.conf`
+or replace `master.age` — `init`, the FIRST `seal` (it records `SVI_PUBKEY`), `passwd` — stop at once
+with "run 'sudo vkt disable' first", because an armed guard has those paths locked; run them
+disarmed, like any package update.
 
 ### Finding plaintext copies: `svi audit`
 
@@ -218,11 +232,13 @@ sudo svi init                                            # choose the passphrase
 | `SVI_RECIPIENT` | (written by `svi init`) | the master key's public half; sealing encrypts to it |
 | `SVI_PUBKEY` | (written by the first `svi seal`) | your identity pubkey; svi refuses every other key |
 | `SVI_DIR` | `/etc/svi` | sealed files and `master.age` (on disk) |
-| `SVI_RUN` | `/run/svi` | unsealed files; must be on tmpfs/ramfs |
+| `SVI_RUN` | `/run/svi` | unsealed files; must be on tmpfs/ramfs, and must be one of vkt's `VKT_KEY_DIRS` — the gate refuses to write a key into a dir the daemon does not say it guards |
 | `SVI_OWNER` | `root` | owner of the unsealed files: the user that reads them |
 | `SVI_ATTEST` | `ask` | after a reboot, before the passphrase: `ask`, `require` or `off` ([After a reboot](#after-a-reboot-check-before-you-unseal-svi-attest)) |
-| `SVI_ALLOW_NO_VKT` | `0` | `1` = let `unseal`/`passwd`/`init`/`verify` go on even when the installed vkt guard's ctl socket does not answer ok+armed+enforce. Read from this file only, never from the environment |
-| `SVI_VKT_BIN`, `SVI_VKT_CTL` | (standard) | DIAGNOSTIC: shift the guard-installed probe binary (empty = `/usr/local/sbin/vkt`, `/usr/bin/vkt`) and the ctl socket it queries (empty = `/run/vkt/ctl`); config file only |
+| `SVI_OPENSSL` | (the first of `/usr/bin/openssl`, `/usr/local/bin/openssl`) | openssl for svi's own keypair checks. Accepted ONLY as `/usr/bin/openssl` or `/usr/local/bin/openssl` (0.3.4): this is the one program that sees the raw seed and opens no key file, so anything else is refused with a warning and the fixed path is used |
+| `SVI_MV`, `SVI_READLINK`, `SVI_INSTALL`, `SVI_FINDMNT`, `SVI_SWAPON`, `SVI_RM`, `SVI_CAT`, `SVI_SHRED` | (resolved from the fixed dirs) | DIAGNOSTIC: name one of these tools by absolute path. Accepted only as `<dir>/<the tool itself>` with `<dir>` one of `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin` — a value outside that jail (a wrong name, `/etc/evil/shred`) is refused with a warning and the tool is resolved from the fixed dirs anyway. Config file only, never the environment; PATH is never consulted for them |
+| `SVI_ALLOW_NO_VKT` | `0` | `1` = let `unseal`/`seal`/`passwd`/`init`/`verify` go on even when the installed vkt guard's ctl socket does not answer ok+armed+enforce (or does not name `SVI_RUN` in `key_dirs`). Read from this file only, never from the environment |
+| ~~`SVI_VKT_BIN`, `SVI_VKT_CTL`~~ | — | **REMOVED in 0.3.4** (where the guard lives cannot be a value in a file that a root arriving before vkt arms can rewrite): the probe is `-x /usr/local/sbin/vkt` and the socket is `/run/vkt/ctl`, both fixed in `svi`; setting these keys in an existing conf does nothing |
 
 ## Moving an existing validator to svi
 
@@ -313,19 +329,22 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
   you type the passphrase again and checks it opens, then shreds the RAM copy.
 - `seal` encrypts to the master's public half (`age -r`): no passphrase, nothing secret needed.
   With `--remove-plaintext` it first opens the result with the passphrase and compares it byte for
-  byte, and only then destroys the input. It never overwrites a sealed file.
+  byte, and only then destroys the input. It never overwrites a sealed file. It runs under the armed
+  guard like the passphrase moments (0.3.4), and the first one also needs the config unlocked.
 - `unseal` checks that the target directory is on tmpfs/ramfs and that no disk swap is active,
   opens the master into RAM, decrypts each secret into a temporary file there — randomly named
   (`.unseal.PID.RND`) and created *exclusively*, so no one can pre-plant a FIFO or symlink under
   a guessed PID-based name — checks the identity is a valid keypair matching `SVI_PUBKEY`, sets
   owner and mode 600, renames it into place, and shreds the master copy. On any failure temporary
   files are shredded. The tools that publish the key (`mv`, `readlink`, `install`, `findmnt`,
-  `swapon`, `rm`, `shred`, `cat`) are resolved once at startup and run by absolute path, so a
-  planted PATH entry cannot lie the ram_ok gate open or redirect the publish.
+  `swapon`, `rm`, `shred`, `cat`) are resolved once at startup against the four root-owned dirs and
+  run by absolute path — PATH is never consulted for them, and a path a conf supplies for one must be
+  that very tool in one of the four dirs — so a planted PATH entry cannot lie the ram_ok gate open
+  or redirect the publish.
 - Passphrases are only ever read by age from the terminal, never from arguments or the environment.
 - Sealed files are plain age files: `age -d -i master.age identity.json.age` opens one without svi
   (age asks for the passphrase of `master.age`).
-- svi is ~350 lines of bash plus a small Python helper (standard library only) for `svi audit`.
+- svi is ~580 lines of bash plus a small Python helper (standard library only) for `svi audit`.
   The keypair checks derive the public key with `openssl pkey`, fed through a pipe. No home-made
   cryptography.
 - An unsealed key is only ever opened by svi's own process (bash), by `age` (which writes it) and
@@ -338,11 +357,37 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
 tests/run.sh       # throwaway keypairs only; no root needed
 ```
 
+The suite reports `skip` (never `fail`) for cases this box cannot support: no `age`/`age-keygen`
+installed (svi resolves them from the system, so a test cannot plant them), disk swap active (svi
+refuses every plaintext write then), or the guard's fixed probe/ctl paths not stageable — those need
+root and a box with no real guard in the way, and the suite never disarms one.
+
 `svi-attest` has no automated test yet. `svi-attest record|check NAME --local` runs it against the
 machine it runs on (as root, through `sudo`) to try it out. That proves nothing about the machine:
 never use `--local` to decide whether to unseal.
 
 ## Changelog
+
+- **0.3.4** (the trust anchors stop being config values; no format changes):
+  - the gate's own paths are hard-coded: the probe is `-x /usr/local/sbin/vkt`, the ctl socket is
+    `/run/vkt/ctl`, and the code that judges the daemon's answer runs as `/usr/bin/python3` — no PATH
+    lookup anywhere on it. `SVI_VKT_BIN`/`SVI_VKT_CTL` are **removed** (setting them does nothing): a
+    conf writable in the boot window before vkt arms must not be able to point the gate at the
+    attacker's own probe and listener;
+  - the daemon must now also say it guards `SVI_RUN`: its `key_dirs` reply has to name the directory
+    svi writes the plaintext into, or the gate closes with "guard reports it does not protect ..."
+    (this breaks the `SVI_RUN=/dev/shm-evil` poisoned-conf class, where every lock vkt holds guards
+    somewhere else);
+  - `seal` is gated like the passphrase moments (its `--remove-plaintext` opens the master, and the
+    identity goes through the seed pipe);
+  - `init`, the first `seal` (writes `SVI_PUBKEY`) and `passwd` (replaces `master.age`) now refuse
+    **before** any side effect while the box reports itself armed — an armed guard has those paths
+    locked, so they used to die half-way — and say to run `sudo vkt disable` first;
+  - the tools on the secret path (`mv`, `readlink`, `install`, `findmnt`, `swapon`, `rm`, `cat`,
+    `shred`) and the openssl of the seed pipe can no longer be steered by a conf value or by PATH: a
+    `SVI_<TOOL>` (or `SVI_OPENSSL`) value is accepted only as `<one of /usr/bin, /usr/sbin,
+    /usr/local/bin, /usr/local/sbin>/<the tool itself>` — openssl only as `/usr/bin/openssl` or
+    `/usr/local/bin/openssl` — anything else is refused out loud and the fixed dirs answer instead.
 
 - **0.3.3** (hardening for the vkt 0.4.0 era, no format changes):
   - every RAM temp gets a random suffix (`.unseal.$$` → `.unseal.$$.<8 hex>`, drawn once per

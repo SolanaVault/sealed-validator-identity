@@ -21,7 +21,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.3
+SVI_VERSION=0.3.4
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -72,7 +72,10 @@ sanitize_env ${1+"$@"}
 # these settings arrive only from the config (README: config is data); the environment must never
 # supply them, not even via the sanitize fast path (defense deeper than the keep-list omitting
 # them). SVI_CONF stays the one documented environment override and is NOT unset here.
-unset SVI_RECIPIENT SVI_PUBKEY SVI_DIR SVI_RUN SVI_OWNER SVI_ATTEST SVI_OPENSSL SVI_ALLOW_NO_VKT SVI_VKT_BIN SVI_VKT_CTL
+# the SVI_<TOOL> names at the end are the absolute paths absbin() jails (SVI_SHRED, SVI_MV, ...);
+# like the rest they may only ever come from the config file below
+unset SVI_RECIPIENT SVI_PUBKEY SVI_DIR SVI_RUN SVI_OWNER SVI_ATTEST SVI_OPENSSL SVI_ALLOW_NO_VKT \
+      SVI_MV SVI_READLINK SVI_INSTALL SVI_FINDMNT SVI_SWAPON SVI_RM SVI_CAT SVI_SHRED
 # the temp/trap/suffix globals below must never arrive from the caller either (same reasoning as
 # above, for the sanitize fail-open path): TMPF is what the EXIT trap shreds, OUTTMP what it
 # removes, and MKEY/RND would steer the cleanup trap and the temp names
@@ -83,7 +86,15 @@ SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
 read_conf(){ local k v
   [ -r "$SVI_CONF" ] || return 0
   while IFS='=' read -r k v; do
-    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST|SVI_OPENSSL|SVI_ALLOW_NO_VKT|SVI_VKT_BIN|SVI_VKT_CTL) ;; *) continue ;; esac
+    case "$k" in
+      SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST|SVI_OPENSSL|SVI_ALLOW_NO_VKT) ;;
+      # the per-tool absolute paths absbin() jails - listed here so the key set stays closed and
+      # small (every one of them can only ever name the tool itself, in one of the fixed dirs)
+      SVI_MV|SVI_READLINK|SVI_INSTALL|SVI_FINDMNT|SVI_SWAPON|SVI_RM|SVI_CAT|SVI_SHRED) ;;
+      # SVI_VKT_BIN/SVI_VKT_CTL are GONE in 0.3.4: where the guard lives is not something a file
+      # writable in the boot window before it arms may say - they fall out through * continue
+      *) continue ;;
+    esac
     v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"}
     case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
     printf -v "$k" '%s' "$v"
@@ -95,48 +106,73 @@ SVI_OWNER=${SVI_OWNER:-root}
 SVI_PUBKEY=${SVI_PUBKEY:-}
 SVI_RECIPIENT=${SVI_RECIPIENT:-}
 SVI_ATTEST=${SVI_ATTEST:-ask}       # ask | require | off: see attest_gate
-SVI_OPENSSL=${SVI_OPENSSL:-}    # optional absolute openssl path from the config; see OPENSSL_BIN
+SVI_OPENSSL=${SVI_OPENSSL:-}    # optional openssl path from the config, JAILED: see OPENSSL_BIN
 SVI_ALLOW_NO_VKT=${SVI_ALLOW_NO_VKT:-0}  # 1 = skip guard_gate; config file ONLY (unset above first)
-SVI_VKT_BIN=${SVI_VKT_BIN:-}             # DIAGNOSTIC (config file only): guard-installed probe path; empty = the two standard ones
-SVI_VKT_CTL=${SVI_VKT_CTL:-/run/vkt/ctl} # DIAGNOSTIC (config file only): the guard's ctl socket guard_gate queries
 MASTER=$SVI_DIR/master.age
-# the seed pipe's consumer, resolved ONCE, absolute, never through PATH (above pinning PATH is not
-# enough: PATH lists /usr/local/bin before /usr/bin, and a plantable dir that early in it - an
-# untracked /usr/local/bin/openssl the box really had - would eat the seed while vkt locks the
-# real one; vkt >= 0.3.7 integrity-pins and change-watches the paths below). SVI_OPENSSL (the
-# trusted, vkt-locked config) may name one; a relative SVI_OPENSSL is a typo, never a PATH lookup.
-OPENSSL_BIN=$SVI_OPENSSL
-if [[ $OPENSSL_BIN != /* ]]; then
-  OPENSSL_BIN=""
-  for obi in /usr/bin/openssl /usr/local/bin/openssl; do [[ -x $obi ]] && { OPENSSL_BIN=$obi; break; }; done
-  [[ $OPENSSL_BIN ]] || OPENSSL_BIN=/usr/bin/openssl   # none present: openssl fails loudly as before
-fi
 
 die(){ echo "svi: $*" >&2; exit 1; }
 warn(){ echo "svi: WARNING: $*" >&2; }
 keypy(){ python3 -I "$KEYPY" "$@"; }   # audit only: python never reads an unsealed key
 
+# the seed pipe's consumer, resolved ONCE, absolute, never through PATH (above pinning PATH is not
+# enough: PATH lists /usr/local/bin before /usr/bin, and a plantable dir that early in it - an
+# untracked /usr/local/bin/openssl the box really had - would eat the seed while vkt locks the
+# real one; vkt >= 0.3.7 integrity-pins and change-watches the paths below). SVI_OPENSSL (the
+# trusted, vkt-locked config) may still name one, but since 0.3.4 only the TWO REAL INSTALLS are
+# accepted there: this is the one program that sees the raw seed and opens no key file, so vkt's
+# fanotify never judges it and its path is nothing but trust - a conf written before vkt armed (or
+# an attacker's edit of a not-yet-locked one) must not be able to move it to
+# /usr/local/sbin/openssl, /etc/evil/openssl or anywhere else. Rejected values are said out loud
+# and the fixed pair below is used; a relative SVI_OPENSSL was always a typo, never a PATH lookup.
+OPENSSL_BIN=$SVI_OPENSSL
+case "$OPENSSL_BIN" in
+  /usr/bin/openssl|/usr/local/bin/openssl) [ -x "$OPENSSL_BIN" ] || OPENSSL_BIN="" ;;
+  "") ;;
+  *) warn "ignoring SVI_OPENSSL=$OPENSSL_BIN: only /usr/bin/openssl and /usr/local/bin/openssl are accepted"; OPENSSL_BIN="" ;;
+esac
+if [[ -z $OPENSSL_BIN ]]; then
+  for obi in /usr/bin/openssl /usr/local/bin/openssl; do [[ -x $obi ]] && { OPENSSL_BIN=$obi; break; }; done
+  [[ $OPENSSL_BIN ]] || OPENSSL_BIN=/usr/bin/openssl   # none present: openssl fails loudly as before
+fi
+
 # Integrity-relevant helpers that were invoked BY NAME on secret-adjacent paths, resolved ONCE at
-# startup through the same fixed-dirs-then-PATH rule as openssl above (command -v, canonicalised
-# via realpath; vkt >= 0.4.0 integrity-locks the real inodes, so no later PATH lookup can steer
-# them either): mv publishes the plaintext identity and the sealed files, readlink carries seal's
-# "is this an unsealed copy" symlink refusal, install makes the secret dirs and modes, findmnt and
-# swapon alone answer the ram_ok gate (a lying pair gets the key onto disk with swap enabled), rm
-# is shred_f's fallback and the sealed-file cleanup, cat reads the boot id the attest gate trusts,
-# shred the RAM wipes (vkt locks that inode either way - absolutized trivially). A needed one
-# missing must stop svi at startup, not midway through an unseal. Audited and deliberately left by
-# NAME (purely cosmetic: a plant there can lie about output or waste effort, but never opens,
-# publishes or gates the secret): basename hostname uptime date sleep id cmp head touch chmod
-# chown grep sed fstrim - and age/age-keygen, whose exact NAMES vkt's fanotify/allow rules match
-# (the seed pipe's env/od/tr/stat/openssl stay pinned as in 0.3.1, untouched).
-absbin(){ local c p q
-  # fixed dirs first (util-linux tools like swapon live in /usr/sbin, which the seed-pipe rule
-  # above does not list); command -v + realpath only as the final spec-mandated fallback
-  for c in "/usr/bin/$1" "/bin/$1" "/usr/sbin/$1" "/sbin/$1"; do
+# startup against the fixed root-owned dirs only, never through PATH. A LOCK cannot catch a boot-
+# window swap (it exists only once vkt arms), so since 0.4.1 vkt adds these tools to its change-
+# WATCH baseline: the persisted, cross-boot hashes report a replacement made before vkt ever
+# started. mv publishes the plaintext identity
+# and the sealed files, readlink carries seal's "is this an unsealed copy" symlink refusal, install
+# makes the secret dirs and modes, findmnt and swapon alone answer the ram_ok gate (a lying pair
+# gets the key onto disk with swap enabled), rm is shred_f's fallback and the sealed-file cleanup,
+# cat reads the boot id the attest gate trusts, shred the RAM wipes (vkt locks that inode either way
+# - absolutized trivially). A needed one missing must stop svi at startup, not midway through an
+# unseal. Audited and deliberately left by NAME (purely cosmetic: a plant there can lie about output
+# or waste effort, but never opens, publishes or gates the secret): basename hostname uptime date
+# sleep id cmp head touch chmod chown grep sed fstrim - and age/age-keygen, whose exact NAMES vkt's
+# fanotify/allow rules match (the seed pipe's env/od/tr/stat/openssl stay pinned as in 0.3.1,
+# untouched).
+# A path from the config (SVI_SHRED=/usr/bin/shred, SVI_MV=..., the names read_conf allows) is
+# JAILED, not trusted: it must be exactly <one fixed dir>/<the tool's own name> - same basename,
+# same dir set as the resolution below, nothing else - and exist. Anything else (a conf written in
+# the boot window before vkt arms naming /etc/evil/shred, a typo, a symlink out of the dirs) is
+# refused OUT LOUD and the tool is resolved against the fixed dirs anyway. 0.3.3 ended this
+# resolution with `command -v`, i.e. PATH: a PATH that lists a plantable dir (the live box really
+# had an untracked /usr/local/bin) decided which shred answered "wiped" - so PATH is gone here too.
+FIXED_DIRS="/usr/bin /usr/sbin /usr/local/bin /usr/local/sbin"
+absbin(){ local name=$1 confv cv d c q
+  confv=SVI_${name^^}; cv=${!confv:-}
+  if [ -n "$cv" ]; then
+    for d in $FIXED_DIRS; do
+      if [ "$cv" = "$d/$name" ] && [ -x "$cv" ]; then
+        q=$("$RP" -f "$cv" 2>/dev/null) || q=$cv; printf '%s\n' "$q"; return 0; fi
+    done
+    warn "ignoring $confv=$cv: it must be $name itself in one of: $FIXED_DIRS"
+  fi
+  # util-linux tools like swapon live in /usr/sbin; /bin and /sbin are the merged-usr siblings of
+  # /usr/bin and /usr/sbin (root-owned, same inodes) and stay in the search list for the boxes
+  # where a package still installs only there
+  for d in $FIXED_DIRS /bin /sbin; do c=$d/$name
     [ -x "$c" ] && { q=$("$RP" -f "$c" 2>/dev/null) || q=$c; printf '%s\n' "$q"; return 0; }; done
-  p=$(command -v "$1" 2>/dev/null) || return 1
-  [ -x "$p" ] || return 1
-  q=$("$RP" -f "$p" 2>/dev/null) && printf '%s\n' "$q" || printf '%s\n' "$p"; }
+  return 1; }
 MV_BIN=$(absbin mv)             || die "mv is not installed (Debian/Ubuntu: apt install coreutils)"
 READLINK_BIN=$(absbin readlink) || die "readlink is not installed (Debian/Ubuntu: apt install coreutils)"
 INSTALL_BIN=$(absbin install)   || die "install is not installed (Debian/Ubuntu: apt install coreutils)"
@@ -251,7 +287,9 @@ ATTESTED=$SVI_RUN/.attested
 boot_id(){ "$CAT_BIN" /proc/sys/kernel/random/boot_id; }
 attest_gate(){ local ans host
   case "$SVI_ATTEST" in off) return 0 ;; ask|require) ;; *) die "SVI_ATTEST must be ask, require or off (is '$SVI_ATTEST')" ;; esac
-  [ -f "$ATTESTED" ] && [ "$(head -1 "$ATTESTED")" = "$(boot_id)" ] && return 0
+  # read the note with BASH's own redirect: head/cat would be a helper process that is not on the
+  # preset's list of allowed readers, and vkt's fanotify denies such an open before the gate could
+  if [ -f "$ATTESTED" ]; then IFS= read -r _note < "$ATTESTED" || _note=""; [ "$_note" = "$(boot_id)" ] && return 0; fi
   host=$(hostname)
   { echo "svi: nobody confirmed this server is unchanged since it booted ($(uptime -s 2>/dev/null))."
     echo "     If that reboot was not yours, someone may have changed the programs that read this"
@@ -264,33 +302,79 @@ attest_gate(){ local ans host
   [ "$ans" = unchecked ] || die "not unsealing. Run the check, then try again."
   prep_run; printf '%s\nunchecked %s by %s\n' "$(boot_id)" "$(date -u +%FT%TZ)" "${SUDO_USER:-$(id -un)}" > "$ATTESTED"; }
 
-# Secret-revealing operator moments (unseal, passwd, init, verify: passphrase into age, key into
-# RAM) happen only under an ARMED guard: vkt >= 0.4.0 is what kernel-refuses untrusted creates and
-# opens around the key dir and turns its fanotify-allowed processes into BPF-trusted writers -
-# without it the pinned paths and random temps are hopes, not guarantees. No guard binary
-# installed -> nothing to demand: skip and never touch the socket. One installed -> ask the DAEMON
-# directly on its ctl socket: `vkt status` prints human text ("armed           True"), so the
-# CLI is not worth exec-ing at all - this sends the same {"cmd":"status"} the CLI sends and
-# requires ok && armed && enforce in the JSON answer. ANY failure closes the gate: no socket
-# file, no daemon listening, refused connect, timeout, garbage, dead python3 (the cmd_* `need`
-# lines name python3 first so a missing one says "not installed", not "guard not armed"). The
-# SVI_VKT_BIN/SVI_VKT_CTL knobs only shift the probe for diagnostics from the (vkt-locked, mode
-# 600) config file - the environment is stripped first. SVI_ALLOW_NO_VKT=1, config file only,
-# is the sole skip channel and is said out loud.
-guard_gate(){ local vb=${SVI_VKT_BIN:-} v
-  if [ "$SVI_ALLOW_NO_VKT" = 1 ]; then warn "SVI_ALLOW_NO_VKT=1 in $SVI_CONF: going on without a checked guard"; return 0; fi
-  [ -n "$vb" ] || for v in /usr/local/sbin/vkt /usr/bin/vkt; do [ -x "$v" ] && { vb=$v; break; }; done
-  [ -n "$vb" ] || return 0                          # guard not even installed: skip, no socket talk
-  python3 -I -c 'import json, socket, sys
+# Secret-revealing operator moments (unseal, seal, passwd, init, verify: passphrase into age, key
+# into RAM, the raw seed through openssl) happen only under an ARMED guard: vkt >= 0.4.0 is what
+# kernel-refuses untrusted creates and opens around the key dir and turns its fanotify-allowed
+# processes into BPF-trusted writers - without it the pinned paths and random temps are hopes, not
+# guarantees. No guard binary installed -> nothing to demand: skip and never touch the socket. One
+# installed -> ask the DAEMON directly on its ctl socket: `vkt status` prints human text ("armed
+#           True"), so the CLI is not worth exec-ing at all - this sends the same {"cmd":"status"}
+# the CLI sends. Since 0.3.4 NOTHING about the guard comes from the config any more: the probe is
+# /usr/local/sbin/vkt (its existence only, -x; it is never run) and the socket is /run/vkt/ctl, both
+# written into this file. A conf editable in the boot window before vkt arms - exactly the window
+# this gate exists for - could otherwise name a friendly probe and a socket of its own, and every
+# answer would have come from the attacker's listener; SVI_VKT_BIN/SVI_VKT_CTL are gone, because
+# honoring them is honoring the attacker's answer sheet. The decision code runs as /usr/bin/python3,
+# a fixed interpreter, for the same reason: that lookup was one plantable symlink away, on the one
+# path whose answer decides whether the box is trusted at all.
+# Beyond ok && armed && enforce the daemon must also name the directory svi writes the plaintext
+# INTO: SVI_RUN has to be one of the key_dirs the daemon says it guards. A conf that moved SVI_RUN
+# to /dev/shm-evil hands the key out next to the attacker's collector while every lock vkt holds
+# points somewhere else, and only the daemon's own reply can tell the two cases apart. ANY failure
+# closes the gate: no socket file, no daemon listening, refused connect, timeout, garbage, dead
+# python3 (the cmd_* `need` lines name python3 first so a missing one says "not installed", not
+# "guard not armed"). SVI_ALLOW_NO_VKT=1, config file only, is the sole skip channel and is said
+# out loud.
+PY=/usr/bin/python3                        # the gate's own interpreter: never a PATH lookup, ever
+# ctl_status MODE SOCKET RUN - one ctl query, two callers, answers through the exit code:
+#   gate  0 = ok && armed && enforce AND RUN among the key_dirs the daemon names;
+#         1 = every other outcome (silent: guard_gate gives the fail-closed message);
+#         2 = armed, but the daemon does not say it guards RUN - the reason is printed here, since
+#             only the daemon's own answer can say what it disagrees with
+#   conf  0 = the daemon says the box is ARMED right now, i.e. the config and the sealed dir sit
+#         under vkt's `lock /etc/svi/svi.conf` rule and cannot be written; 1 = not armed / nothing
+#         answering (the callers treat "cannot tell me it is armed" as "not armed")
+ctl_status(){ "$PY" -I -c 'import json, os, socket, sys
+mode, sock, run = sys.argv[1], sys.argv[2], sys.argv[3]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3)
 try:
-    s.connect(sys.argv[1])
+    s.connect(sock)
     s.sendall(b"{\"cmd\": \"status\"}\n")
     d = json.loads(s.makefile().readline() or "{}")
 except Exception:
     sys.exit(1)                                     # no socket, no daemon, timeout, garbage
-sys.exit(0 if d.get("ok") and d.get("armed") and d.get("enforce") else 1)' "$SVI_VKT_CTL" \
-    || die "guard not armed; refusing to unseal into an unguarded box (set SVI_ALLOW_NO_VKT=1 in $SVI_CONF to override)"; }
+if mode == "conf":
+    sys.exit(0 if d.get("ok") and d.get("armed") else 1)
+if not (d.get("ok") and d.get("armed") and d.get("enforce")):
+    sys.exit(1)
+kd = [os.path.normpath(x) for x in str(d.get("key_dirs") or "").split()]
+rn = os.path.normpath(run)
+# vkt marks the WHOLE subtree under each key dir, so a dir below a named one (SVI_RUN=/run/svi/data
+# with VKT_KEY_DIRS=/run/svi) is genuinely guarded and allowed; a sibling or outside dir is not
+if run and not any(rn == k or rn.startswith(k + os.sep) for k in kd):
+    print("svi: guard reports it does not protect %s (key_dirs=%s)" % (run, " ".join(kd) or "(none)"), file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)' "$1" "$2" "$3"; }
+guard_gate(){ local rc=0
+  if [ "$SVI_ALLOW_NO_VKT" = 1 ]; then warn "SVI_ALLOW_NO_VKT=1 in $SVI_CONF: going on without a checked guard"; return 0; fi
+  [ -x /usr/local/sbin/vkt ] || return 0             # guard not even installed: skip, no socket talk
+  ctl_status gate /run/vkt/ctl "$SVI_RUN" || rc=$?
+  [ "$rc" = 0 ] && return 0
+  [ "$rc" = 2 ] && exit 1                            # ctl_status already said what the daemon denies
+  die "guard not armed; refusing to open keys on an unguarded box (set SVI_ALLOW_NO_VKT=1 in $SVI_CONF to override)"; }
+
+# The flows that MUTATE the config or the sealed directory - init writes SVI_RECIPIENT, the first
+# `svi seal` SVI_PUBKEY, passwd replaces master.age - cannot finish under an armed guard: vkt's svi
+# preset `lock`s /etc/svi/svi.conf and marks the folder above it, so set_conf's sed/append and the
+# final `mv ... $MASTER` are refused. 0.3.3 learned this at the END of the flow (master on disk,
+# conf never updated, an age error and a puzzled operator), so the box is asked the same ctl status
+# BEFORE the first side effect and told what to run instead. No skip channel, not even
+# SVI_ALLOW_NO_VKT: that knob claims "no guard is checking me", which cannot unlock a locked file -
+# and where no vkt is installed (or nothing answers the socket) the daemon cannot claim the box is
+# armed, so those boxes go on exactly as before.
+conf_guarded_die(){ [ -x /usr/local/sbin/vkt ] || return 0
+  if ctl_status conf /run/vkt/ctl "$SVI_RUN"; then
+    die "the config is guarded while vkt is armed: run 'sudo vkt disable' first"; fi; }
 
 cmd_attested(){ local bid=${1:-} h=${2:-}
   [[ "$bid" =~ ^[0-9a-f-]{32,36}$ ]] || die "usage: svi attested BOOT_ID [LIST_HASH]"
@@ -316,9 +400,10 @@ set_conf(){ local k=$1 v=$2
   if grep -q "^$k=" "$SVI_CONF"; then sed -i "s|^$k=.*|$k=$v|" "$SVI_CONF"; else echo "$k=$v" >>"$SVI_CONF"; fi; }
 
 cmd_init(){ local tmp rcp chk
-  need age age-keygen shred python3          # python3: guard_gate's probe (name it, do not let it surface as "guard not armed")
+  need age age-keygen shred python3          # python3: guard_gate's decision helper runs as /usr/bin/python3 (name it here, so a missing one says "not installed", not "guard not armed")
   [ ! -e "$MASTER" ] || die "$MASTER already exists (svi passwd changes the passphrase)"
   guard_gate
+  conf_guarded_die                           # init ALWAYS writes SVI_RECIPIENT: never a half-done install
   prep_run; "${INSTALL_BIN}" -d -m 700 "$SVI_DIR"
   temp_in_run tmp newmaster; TMPF=$tmp
   trap 'shred_f "$TMPF" >/dev/null 2>&1; "${RM_BIN}" -f "$MASTER.tmp"; true' EXIT
@@ -349,6 +434,14 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
     *) [ -z "$in" ] || die "seal: one file at a time"; in=$1; shift ;;
   esac; done
   [ -n "$in" ] || die "usage: svi seal KEYPAIR | svi seal --secret NAME FILE   [--remove-plaintext]"
+  # seal is a key-touching flow too, so (like unseal/passwd/init/verify) NOTHING here runs before
+  # the guard says it is armed: --remove-plaintext opens the master with the passphrase, the
+  # identity goes through key_check (the raw seed), and the sealed file is published with mv. The
+  # option parsing above reads argv only, so a mistyped command is still a usage error, not a gate.
+  guard_gate
+  # and the FIRST `svi seal` writes SVI_PUBKEY into the conf, which an armed guard has locked
+  # (conf_guarded_die): refuse before the first side effect instead of dying at the set_conf below
+  if [ "$name" = identity ] && [ -z "$SVI_PUBKEY" ]; then conf_guarded_die; fi
   need age openssl python3 shred; need_master
   [ -f "$in" ] || die "$in: no such file"
   case "$("${READLINK_BIN}" -f "$in")/" in "$("${READLINK_BIN}" -f "$SVI_RUN")"/*) die "$in is an unsealed copy: it is sealed already" ;; esac
@@ -454,7 +547,9 @@ cmd_verify(){ local n src
     echo "ok: $n"; done; }
 
 cmd_passwd(){ local chk
-  need age age-keygen python3; guard_gate; open_master   # prompts only under the armed guard
+  need age age-keygen python3; guard_gate
+  conf_guarded_die                           # passwd replaces master.age inside the locked $SVI_DIR: ask before the prompt, not after the mv
+  open_master                                # prompts only under the armed guard
   echo "Choose the NEW passphrase:"
   create_excl "$MASTER.new"
   age -p "$MKEY" > "$MASTER.new" || { "${RM_BIN}" -f "$MASTER.new"; die "age failed; passphrase unchanged"; }
