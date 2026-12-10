@@ -9,7 +9,6 @@
 #   svi unseal [NAME...]                            passphrase once -> secrets in RAM (default: all)
 #   svi wipe [NAME...]                              shred RAM copies and verify (default: all)
 #   svi status                                      what is sealed/unsealed; exit 0 = identity unsealed
-#   svi run [NAME...] -- COMMAND [ARGS...]          unseal, run COMMAND, wipe again (default: identity)
 #   svi wait [NAME] [--timeout S]                   block until NAME (default identity) is unsealed
 #   svi verify                                      passphrase -> check every sealed file opens
 #   svi passwd                                      change the passphrase
@@ -22,19 +21,64 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.0
-SELF=$(readlink -f "$0")
+SVI_VERSION=0.3.1
+# helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
+# lookups (readlink here, the `need` checks) resolve from root-owned directories
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# PATH is not enough for the key_check seed pipe: env, openssl, od and tr can all SEE the raw seed
+# yet open no key file, so vkt's fanotify never adjudicates them (it locks/pins them as files from
+# >= 0.3.7 instead) - a plantable /usr/local/bin/X early in PATH would sit on the pipe and record
+# every unseal. Anything that can see the seed is therefore exec'd at a fixed absolute path (first
+# of /usr/bin/X, /bin/X; merged-usr keeps those the same inode so vkt's lock on /usr/bin/X covers
+# both) - stat is absolutized for symmetry. A name found nowhere stays bare and fails loudly.
+fixedbin(){ local c; for c in "/usr/bin/$1" "/bin/$1"; do [[ -x $c ]] && { echo "$c"; return 0; }; done; echo "$1"; }
+RB=$(fixedbin readlink)
+SELF=$("$RB" -f "$0")
+ENV_BIN=$(fixedbin env); OD_BIN=$(fixedbin od); TR_BIN=$(fixedbin tr); STAT_BIN=$(fixedbin stat)
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 KEYPY=$ROOT/lib/svi_key.py
-# helpers come from the system, never from the caller's PATH
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# vkt's script rule checks which NAMEs svi's environment holds when the key is opened and denies
+# any name it does not know - and it cannot know what a unit's EnvironmentFile= injects: on the
+# live box FD_CONFIG from /etc/default/firedancer (the wait drop-in runs inside the unit) turned
+# every read by `svi wait` into a denial and the validator never started. svi cannot know either,
+# so it hands itself a clean environment: any name outside the keep-list below makes the first
+# copy re-exec itself as a second one through env -i with only the kept assignments; the second
+# copy has nothing left to drop (the loop never spins twice). /proc/self/environ is the exec
+# snapshot vkt itself reads. Kept from SVI_*: only SVI_CONF, the documented override (vkt refuses
+# the key to svi with SVI_* in its environment anyway, so keeping it changes nothing security-
+# wise) - and never BASH_ENV/ENV/SHELLOPTS/BASHOPTS/PROMPT_COMMAND or loader/injection names
+# (LD_*, OPENSSL_*, PYTHON*, GCONV_PATH, ...), which the allow-list simply omits. This removes
+# false denials only: vkt still checks the code and names. Unaffected: passphrases and
+# attestation (age and svi read /dev/tty, never the environment). SUDO_USER is kept so the
+# "unchecked" note can still say who typed it. Every name is also in vkt's ENV_OK by exact name or
+# its globs (checked 2026-12): TERM_PROGRAM, SSH_CLIENT_IP, SSH2_CLIENT and SSH_AGENT_PID are not,
+# keeping them could only ever cause a denial, so they are not kept.
+KEEPENV=" PATH HOME USER LOGNAME SHELL TERM COLORTERM LANG LC_ALL LC_CTYPE LC_MESSAGES TZ HOSTNAME PWD OLDPWD SHLVL EDITOR VISUAL PAGER SSH_TTY SSH_CONNECTION SSH_CLIENT SSH_AUTH_SOCK XDG_RUNTIME_DIR XDG_SESSION_ID DBUS_SESSION_BUS_ADDRESS INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE SUDO_USER SVI_CONF "
+sanitize_env(){ local pair name keep=() dirty=0        # "$@" = svi's own command line
+  # a SELF with = (repo under /opt/svi=v1) would come back as a NAME=VALUE assignment and die 127:
+  # then run unsanitized instead (fail closed: vkt visibly DENIES the key), never crash-loop. An
+  # sh -c 'exec "$0" "$@"' wrapper works around it but drags /usr/bin/sh into the key path: no.
+  [[ $SELF == *=* ]] && return 0
+  while IFS= read -r -d '' pair || [ -n "$pair" ]; do  # NUL-separated pairs
+    name=${pair%%=*}
+    if [[ $pair == *=* && $KEEPENV == *" $name "* ]]; then keep+=("$pair"); else dirty=1; fi
+  done < /proc/self/environ
+  # NAME=VALUE parsing ends at $SELF, the first operand without = (a lone - only means -i again,
+  # parsing continues past it - kept because older env accept it there; args with = come after
+  # the command and are argv anyway)
+  if ((dirty)); then exec "$ENV_BIN" -i ${keep[@]+"${keep[@]}"} - "$SELF" ${1+"$@"}; fi; }
+sanitize_env ${1+"$@"}
+# these settings arrive only from the config (README: config is data); the environment must never
+# supply them, not even via the sanitize fast path (defense deeper than the keep-list omitting
+# them). SVI_CONF stays the one documented environment override and is NOT unset here.
+unset SVI_RECIPIENT SVI_PUBKEY SVI_DIR SVI_RUN SVI_OWNER SVI_ATTEST SVI_OPENSSL
 SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
 # The config is read as KEY=VALUE lines, never run as shell code: who can write it must not be able
 # to run code inside svi. (vkt also refuses the key to an svi started with SVI_* in its environment.)
 read_conf(){ local k v
   [ -r "$SVI_CONF" ] || return 0
   while IFS='=' read -r k v; do
-    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST) ;; *) continue ;; esac
+    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST|SVI_OPENSSL) ;; *) continue ;; esac
     v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"}
     case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
     printf -v "$k" '%s' "$v"
@@ -46,7 +90,19 @@ SVI_OWNER=${SVI_OWNER:-root}
 SVI_PUBKEY=${SVI_PUBKEY:-}
 SVI_RECIPIENT=${SVI_RECIPIENT:-}
 SVI_ATTEST=${SVI_ATTEST:-ask}       # ask | require | off: see attest_gate
+SVI_OPENSSL=${SVI_OPENSSL:-}    # optional absolute openssl path from the config; see OPENSSL_BIN
 MASTER=$SVI_DIR/master.age
+# the seed pipe's consumer, resolved ONCE, absolute, never through PATH (above pinning PATH is not
+# enough: PATH lists /usr/local/bin before /usr/bin, and a plantable dir that early in it - an
+# untracked /usr/local/bin/openssl the box really had - would eat the seed while vkt locks the
+# real one; vkt >= 0.3.7 integrity-pins and change-watches the paths below). SVI_OPENSSL (the
+# trusted, vkt-locked config) may name one; a relative SVI_OPENSSL is a typo, never a PATH lookup.
+OPENSSL_BIN=$SVI_OPENSSL
+if [[ $OPENSSL_BIN != /* ]]; then
+  OPENSSL_BIN=""
+  for obi in /usr/bin/openssl /usr/local/bin/openssl; do [[ -x $obi ]] && { OPENSSL_BIN=$obi; break; }; done
+  [[ $OPENSSL_BIN ]] || OPENSSL_BIN=/usr/bin/openssl   # none present: openssl fails loudly as before
+fi
 
 die(){ echo "svi: $*" >&2; exit 1; }
 warn(){ echo "svi: WARNING: $*" >&2; }
@@ -55,7 +111,11 @@ keypy(){ python3 -I "$KEYPY" "$@"; }   # audit only: python never reads an unsea
 # Solana keypair check in bash + openssl, so the unsealed key is only ever opened by svi itself
 # (a guard like vkt then has a small, fixed set of programs to trust). Prints the pubkey; exit 2:
 # not a keypair (JSON array of 64 numbers 0..255), 3: private and public halves do not match.
-# The seed reaches openssl on a pipe (printf is a builtin: no command line, no temp file).
+# The seed reaches openssl on a pipe (printf is a builtin: no command line, no temp file); env, od
+# and tr finish the pipe, every one of them at its fixed absolute path from above ($ENV_BIN,
+# $OPENSSL_BIN, $OD_BIN, $TR_BIN - PATH can never steer this line), and under "$ENV_BIN" -i so
+# OPENSSL_CONF/OPENSSL_MODULES/OPENSSL_DIR cannot reach openssl even when sanitize short-circuited.
+# All four binaries are integrity-pinned/locked and change-watched by vkt (updates: vkt disable).
 B58=123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
 b58(){ local -a d=() ; local b c j z=0 lead=1 out=""
   for b in "$@"; do
@@ -70,7 +130,7 @@ b58(){ local -a d=() ; local b c j z=0 lead=1 out=""
 key_check(){ local f=$1 data sz v i esc="" spki got
   local -a n p
   [ -f "$f" ] || { echo "svi: $f: no such file" >&2; return 2; }
-  sz=$(stat -c %s "$f"); ((sz >= 129 && sz <= 2048)) || { echo "svi: $f: not a Solana keypair file" >&2; return 2; }
+  sz=$("$STAT_BIN" -c %s "$f"); ((sz >= 129 && sz <= 2048)) || { echo "svi: $f: not a Solana keypair file" >&2; return 2; }
   IFS= read -r -d '' data < "$f" || true
   data=${data//[[:space:]]/}
   [[ $data =~ ^\[([0-9]+,){63}[0-9]+\]$ ]] || { echo "svi: $f: not a Solana keypair file (expected a JSON array of 64 numbers)" >&2; return 2; }
@@ -80,7 +140,8 @@ key_check(){ local f=$1 data sz v i esc="" spki got
   for ((i = 0; i < 32; i++)); do printf -v esc '%s\\x%02x' "$esc" "${n[i]}"; done
   # PKCS#8 wrapper of a raw Ed25519 seed (RFC 8410) -> openssl answers with the SPKI public key
   read -r -a p < <(printf "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20$esc" |
-                   openssl pkey -inform DER -pubout -outform DER 2>/dev/null | od -An -v -tu1 | tr '\n' ' ')
+                   "$ENV_BIN" -i LANG=C "$OPENSSL_BIN" pkey -inform DER -pubout -outform DER 2>/dev/null |
+                   "$OD_BIN" -An -v -tu1 | "$TR_BIN" '\n' ' ')
   esc=""
   spki="48 42 48 5 6 3 43 101 112 3 33 0"
   ((${#p[@]} == 44)) && [ "${p[*]:0:12}" = "$spki" ] || { echo "svi: openssl could not derive an Ed25519 public key" >&2; return 1; }
@@ -276,25 +337,6 @@ cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk=""
     sleep 1; n=$((n + 1)); done
   echo "svi: $name is unsealed${pk:+ ($pk)}"; }
 
-# unseal for the duration of one command, then wipe what this run unsealed (not what was already
-# unsealed before). The validator keeps a key in memory after set-identity, so the file can go.
-cmd_run(){ local names=() n mine=() rc
-  while [ $# -gt 0 ] && [ "$1" != -- ]; do valid_name "$1"; names+=("$1"); shift; done
-  [ "${1:-}" = -- ] && shift
-  [ $# -gt 0 ] || die "usage: svi run [NAME...] -- COMMAND [ARGS...]   (NAME defaults to identity)"
-  [ ${#names[@]} -gt 0 ] || names=(identity)
-  for n in "${names[@]}"; do [ -e "$(plain_of "$n")" ] || mine+=("$n"); done
-  if [ ${#mine[@]} -gt 0 ]; then
-    trap 'cmd_wipe "${mine[@]}" >/dev/null 2>&1; shred_f "${MKEY:-/nonexistent}" >/dev/null 2>&1; true' EXIT
-    trap 'exit 130' INT TERM HUP
-    open_master
-    for n in "${mine[@]}"; do unseal_one "$n" >&2; done
-    shred_f "$MKEY"; MKEY=""; fi
-  # through env: COMMAND is always a program, never a shell builtin or function running inside svi
-  SVI_IDENTITY=$(plain_of identity) env -- "$@" && rc=0 || rc=$?
-  [ ${#mine[@]} -eq 0 ] || { cmd_wipe "${mine[@]}" >&2; echo "svi: wiped again after the command" >&2; }
-  return "$rc"; }
-
 cmd_verify(){ local n src
   need age age-keygen openssl python3; open_master
   for n in $(sealed_names); do src=$(sealed_of "$n")
@@ -332,7 +374,6 @@ case "${1:-}" in
   unseal) shift; cmd_unseal "$@" ;;
   wipe) shift; cmd_wipe "$@" ;;
   status) shift; cmd_status ;;
-  run) shift; cmd_run "$@" ;;
   wait) shift; cmd_wait "$@" ;;
   verify) shift; cmd_verify ;;
   passwd) shift; cmd_passwd ;;

@@ -20,3 +20,11 @@ SVI_OWNER=root
 # svi-attest (README, "After a reboot")? ask: without a check, type "unchecked" to go on;
 # require: refuse without a check; off: never ask.
 SVI_ATTEST=ask
+
+# Optional: absolute path of the openssl for svi's own keypair checks (it derives the identity's
+# public key; the seed reaches it on a pipe, so svi never looks openssl up in PATH - and the rest
+# of that pipe, env/od/tr, runs at fixed absolute paths too, all locked/pinned by vkt). The config
+# is trusted (mode 600, locked by vkt); a relative path is ignored. Empty = the first of
+# /usr/bin/openssl, /usr/local/bin/openssl. This setting does NOT reach lib/svi_key.py (the audit
+# / test helper, which never runs on the key path): give it --openssl PATH on its command line.
+SVI_OPENSSL=

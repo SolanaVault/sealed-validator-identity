@@ -58,7 +58,6 @@ svi init                                         create the master key (asks for
 svi seal KEYPAIR [--remove-plaintext]            seal the validator identity (no passphrase needed)
 svi seal --secret NAME FILE [--remove-plaintext] seal another secret, e.g. a provider API token
 svi unseal [NAME...]                             passphrase once -> secrets in RAM (default: all)
-svi run [NAME...] -- COMMAND [ARGS...]           unseal, run COMMAND, wipe again (default: identity)
 svi wipe [NAME...]                               shred RAM copies and verify (default: all)
 svi status                                       what is sealed/unsealed; exit 0 = identity unsealed
 svi wait [NAME] [--timeout S]                    block until NAME (default identity) is unsealed
@@ -92,26 +91,27 @@ unsealed: cherry-api-token -> /run/svi/cherry-api-token
 (RAM only: gone on reboot or svi wipe)
 ```
 
-### Only for the length of one command: `svi run`
+### One command that needs the key: unseal, run, wipe
 
-If a key is only needed for a moment, don't leave it unsealed at all:
+`svi run -- COMMAND` existed until 0.3.0 and is **gone in 0.3.1** — nothing replaced it, deliberately.
+It exec'd the command through `env`, so any command inherited *svi's* right to read the key while
+vkt, which trusts svi's own helpers, saw only "a program svi started": `svi run -- cmp -l
+/run/svi/identity.json /tmp/zeros` byte-dumped the live key and `svi run -- age -r <attacker-pub>
+-o /tmp/x.age /run/svi/identity.json` encrypted it out for an attacker — no passphrase needed, since
+the key was already unsealed. A confused deputy cannot be fixed by gating it, only removed.
+
+So bracket the window yourself:
 
 ```
-sudo svi run -- agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json
-sudo svi run cherry-api-token -- ods failover --yes
+sudo svi unseal                                                  # your passphrase
+sudo agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json
+sudo svi wipe
 ```
 
-`svi run` unseals the named secrets (default: `identity`), runs the command, and wipes them again
-when it ends, also when it fails or is interrupted. The identity path is also in `$SVI_IDENTITY`.
-Secrets that were already unsealed before stay unsealed. After `set-identity` the validator keeps
-the key in its own memory, so the file can go. COMMAND is always run as a program, never as a shell
-builtin inside svi.
-
-**With vkt:** a command started by `svi run` gets no access through svi. When the secret is already
-unsealed, `svi run` asks for no passphrase, so "svi started it" proves nothing: anyone with root
-could run `svi run -- cat /run/svi/identity.json`. vkt's `svi` preset therefore allows only svi
-itself and its own helpers (age, shred, cmp, its key check). Give the command its own rule (the
-validator binaries have one already), or `vkt disable` around it.
+**With vkt:** give a maintenance command that needs the key its own rule (`exe /usr/bin/<command>`
+in `/etc/vkt/allow.d/`, the validator binaries have one already), or use `vkt disable` around the
+rare operation. vkt's `svi` preset allows only svi itself and the helpers svi starts directly (age,
+age-keygen, shred, cmp) — nothing can launder svi's key access into another command anymore.
 
 ### Finding plaintext copies: `svi audit`
 
@@ -234,11 +234,13 @@ If your validator starts on a throwaway identity and you switch it to the staked
 `set-identity` (or `ods`, or a failover tool), nothing needs the key at boot. After a reboot:
 
 ```
-sudo svi run -- agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json              # Agave
-sudo svi run -- firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json  # Firedancer (fdctl for Frankendancer)
+sudo svi unseal
+sudo agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json                        # Agave
+sudo firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json            # Firedancer (fdctl for Frankendancer)
+sudo svi wipe
 ```
 
-(or `svi unseal` first and keep it unsealed, if other tools on the server need the key too).
+(skip the `svi wipe` and keep it unsealed, if other tools on the server need the key too).
 
 An unplanned reboot then simply leaves the node on its junk key, not voting, until you unseal: the
 same as any restart of such a setup.
@@ -271,15 +273,16 @@ commands that sign (connect, access pass, ...) need it:
 
 ```
 sudo svi seal --secret doublezero-id /root/.config/doublezero/id.json
-sudo svi run doublezero-id -- doublezero address --keypair /run/svi/doublezero-id   # check: your DZ pubkey
+sudo svi unseal doublezero-id && sudo doublezero address --keypair /run/svi/doublezero-id && sudo svi wipe doublezero-id   # check: your DZ pubkey
 sudo shred -u /root/.config/doublezero/id.json && sudo fstrim -v /
 sudo ln -s /run/svi/doublezero-id /root/.config/doublezero/id.json                   # default path -> RAM copy
 ```
 
-From then on: `sudo svi run doublezero-id -- doublezero <command>`. Tested with DoubleZero 0.43
-(IBRL and multicast tunnels unaffected). With vkt enforcing, the `doublezero` CLI needs its own
-allow rule (`exe /usr/bin/doublezero` in `/etc/vkt/allow.d/`), or `vkt disable` around the rare CLI
-commands that sign.
+From then on, for a command that signs: `sudo svi unseal doublezero-id`, run `sudo doublezero
+<command>`, `sudo svi wipe doublezero-id`. Tested with DoubleZero 0.43 (IBRL and multicast tunnels
+unaffected). With vkt enforcing, the `doublezero` CLI needs its own allow rule
+(`exe /usr/bin/doublezero` in `/etc/vkt/allow.d/`), or `vkt disable` around the rare CLI commands
+that sign.
 
 ## Removing the plaintext
 

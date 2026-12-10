@@ -49,14 +49,35 @@ EOF
 tf "helper: private/public mismatch is rejected" pub "$DISK/bad.json"
 echo '{"not": "a key"}' >"$DISK/junk.json"
 tf "helper: non-keypair is rejected" pub "$DISK/junk.json"
-# svi's own check (bash + openssl, what unseal/status/pubkey use) must agree with the python helper
-KC() { bash -c 'source <(sed -n "/^B58=/,/^  b58 \"\${p\[@\]:12:32}\"; }/p" "$1"); key_check "$2"' _ "$SVI" "$1"; }
+# svi's own check (bash + openssl, what unseal/status/pubkey use) must agree with the python helper.
+# The snippet takes the SEED-PIPE MACHINERY FOR REAL too (fixedbin/RB/../ENV_BIN..STAT_BIN and the
+# OPENSSL_BIN resolution), so a regression there is caught; nothing is injected from this harness.
+KC() { bash -c 'source <(sed -n -e "/^fixedbin\(\)/,/^SELF=/p" -e "/^ENV_BIN=/p" -e "/^# the seed pipe/,/^fi$/p" -e "/^B58=/,/^  b58 \"\${p\[@\]:12:32}\"; }/p" "$1"); key_check "$2"' _ "$SVI" "$1"; }
+# ... and both run openssl in a clean environment: with this conf in the environment (it activates
+# a provider whose module cannot load) `openssl pkey` fails if openssl is allowed to read it
+cat >"$DISK/broken.cnf" <<'EOF'
+openssl_conf = openssl_init
+[openssl_init]
+providers = provider_sect
+[provider_sect]
+fips = fips_sect
+[fips_sect]
+activate = 1
+module = /nonexistent/svi-test-fips.so
+EOF
+KCH() { env OPENSSL_CONF="$DISK/broken.cnf" bash -c 'source <(sed -n -e "/^fixedbin\(\)/,/^SELF=/p" -e "/^ENV_BIN=/p" -e "/^# the seed pipe/,/^fi$/p" -e "/^B58=/,/^  b58 \"\${p\[@\]:12:32}\"; }/p" "$1"); key_check "$2"' _ "$SVI" "$1"; }
+PUBH(){ env OPENSSL_CONF="$DISK/broken.cnf" python3 -I "$HERE/../lib/svi_key.py" check "$1" --openssl /usr/bin/openssl; }
 t  "key_check: same pubkey as the helper" test "$(KC "$KEY" 2>/dev/null)" = "$PK"
 t  "key_check: same for another key" test "$(KC "$OTHER" 2>/dev/null)" = "$(pub "$OTHER")"
 tf "key_check: private/public mismatch is rejected" KC "$DISK/bad.json"
 tf "key_check: non-keypair is rejected" KC "$DISK/junk.json"
 printf '[%s]' "$(seq -s, 1 64 | sed 's/^1,/1000,/')" >"$DISK/range.json"
 tf "key_check: a number above 255 is rejected" KC "$DISK/range.json"
+# the seed path sanitizes openssl's environment and names the binary by absolute path (red team
+# 0.3.1): a hostile OPENSSL_CONF must not reach openssl, neither from svi's bash key_check nor
+# from the python helper
+t  "key_check: a hostile OPENSSL_CONF cannot steer openssl" test "$(KCH "$KEY" 2>/dev/null)" = "$PK"
+t  "  ... the python check is just as immune" test "$(PUBH "$KEY" 2>/dev/null)" = "$PK"
 
 # --- init
 tf "seal: refuses before init" "$SVI" seal "$KEY"
@@ -97,20 +118,15 @@ t  "wipe NAME: only that one" sh -c "'$SVI' wipe cherry-api-token && [ ! -e '$UT
 t  "wipe: everything" sh -c "'$SVI' wipe && [ ! -e '$U' ]"
 tf "wait: times out when sealed" "$SVI" wait --timeout 2
 
-# --- run (unseal for one command)
-# shellcheck disable=SC2016  # expanded by the inner shell, on purpose
-t  "run: command sees the identity" pty "$P" "$SVI" run -- sh -c 'test -s "$SVI_IDENTITY" && echo SAW-$(head -c 1 "$SVI_IDENTITY")'
-saw "  ... it was there" "SAW-\["
-t  "  ... wiped afterwards" test ! -e "$U"
-tf "run: passes the command's failure on" pty "$P" "$SVI" run -- false
-t  "  ... and still wipes" test ! -e "$U"
-t  "run NAME: token for one command" pty "$P" "$SVI" run cherry-api-token -- cat "$UT"
-t  "  ... token wiped, identity never unsealed" test ! -e "$UT" -a ! -e "$U"
+# --- `svi run` is gone (0.3.1): it exec'd COMMAND through env, so the command inherited svi's own
+# access to the key (vkt trusts svi's helpers age/cmp): cmp could byte-dump the identity, age could
+# re-encrypt it for an attacker, passphraseless once the key was unsealed. Removed, not gated.
+t  "run: unknown subcommand now, exit 64" sh -c "'$SVI' run -- true </dev/null >/dev/null 2>&1; [ \$? = 64 ]"
+"$SVI" </dev/null >"$DISK/usage" 2>&1
+t  "  ... 'run' is gone from the usage banner" sh -c "! grep -q 'svi run' '$DISK/usage' && grep -q 'svi unseal' '$DISK/usage'"
 pty "$P" "$SVI" unseal identity >/dev/null 2>&1
-t  "run: leaves an already-unsealed identity alone" sh -c "'$SVI' run -- true </dev/null && [ -e '$U' ]"
-# shellcheck disable=SC2016
-tf "run: COMMAND is a program, never a builtin inside svi" sh -c "'$SVI' run -- eval 'echo X >&2' </dev/null"
 t  "pubkey: the unsealed identity's pubkey" sh -c "[ \"\$('$SVI' pubkey)\" = '$PK' ]"
+t  "  ... same after the sanitizing re-exec, FD_CONFIG and all" sh -c "[ \"\$(env FD_CONFIG=x OPENSSL_CONF='$DISK/broken.cnf' BASH_ENV=/nonexistent-bogus '$SVI' pubkey)\" = '$PK' ]"
 tf "seal: refuses to seal an unsealed copy" "$SVI" seal --secret again "$U"
 t  "  ... nothing written" test ! -e "$DISK/sealed/again.age"
 "$SVI" wipe >/dev/null
@@ -127,6 +143,42 @@ t  "path: identity" test "$("$SVI" path identity)" = "$U"
 t  "path: a secret" test "$("$SVI" path cherry-api-token)" = "$UT"
 t  "is-sealed: yes" "$SVI" is-sealed cherry-api-token
 tf "is-sealed: no" "$SVI" is-sealed vultr-api-key
+
+# --- svi hands itself a clean environment (0.3.1, vkt's script rule counts environment NAMEs:
+# FD_CONFIG from a unit's EnvironmentFile= once denied the key to `svi wait` every time)
+sed "s|^SVI_RUN=.*|SVI_RUN=$RAM/other|" "$SVI_CONF" > "$DISK/other.conf"
+t  "env: FD_CONFIG/OPENSSL_CONF/BASH_ENV pollution: version works, banner fine" sh -c "env FD_CONFIG=x OPENSSL_CONF='$DISK/broken.cnf' BASH_ENV=/nonexistent-bogus '$SVI' version | grep -q '^svi [0-9]'"
+t  "env: unknown names dropped, SVI_CONF kept through the re-exec" sh -c "[ \"\$(env FD_CONFIG=x LD_PRELOAD=/nope '$SVI' path identity)\" = '$U' ] && [ \"\$(env FD_CONFIG=x SVI_CONF='$DISK/other.conf' '$SVI' path identity)\" = '$RAM/other/identity.json' ]"
+
+# the seed pipe must never run a PATH-found openssl: on the live box PATH listed /usr/local/bin
+# BEFORE /usr/bin, and while vkt was armed an untracked /usr/local/bin/openssl plant would have
+# eaten the seed of every status/pubkey/wait key_check. Self-contained: seed the RAM copy directly.
+mkdir -p "$DISK/fakebin"
+printf '#!/bin/sh\ntouch "%s/openssl-plant-hit"\nexit 7\n' "$DISK" > "$DISK/fakebin/openssl"
+printf '#!/bin/sh\ntouch "%s/env-plant-hit"\nexec /usr/bin/env "$@"\n' "$DISK" > "$DISK/fakebin/env"
+printf '#!/bin/sh\ntouch "%s/od-plant-hit"\nexec /usr/bin/od "$@"\n' "$DISK" > "$DISK/fakebin/od"
+chmod 700 "$DISK/fakebin/openssl" "$DISK/fakebin/env" "$DISK/fakebin/od"
+sh -c "mkdir -p '$RAM/svi'; cp '$KEY' '$U'"
+t  "seed: never fed to a plant first in PATH" sh -c "rm -f '$DISK'/*-plant-hit; env PATH='$DISK/fakebin:'\"\$PATH\" '$SVI' pubkey > '$DISK/pk.fake' 2>/dev/null; [ \"\$(cat '$DISK/pk.fake')\" = '$PK' ] && [ ! -e '$DISK/openssl-plant-hit' ]"
+# env and od open no key file, so vkt never adjudicates them: a plant on their PATH spot would see
+# the seed (od even the full decimalization) - svi execs them by fixed path, so neither gets run
+t  "seed: the PATH plant gets env and od too, still no touch" sh -c "rm -f '$DISK'/*-plant-hit; env PATH='$DISK/fakebin:'\"\$PATH\" '$SVI' pubkey > '$DISK/pk.fake' 2>/dev/null; [ \"\$(cat '$DISK/pk.fake')\" = '$PK' ] && [ ! -e '$DISK/env-plant-hit' ] && [ ! -e '$DISK/od-plant-hit' ]"
+# SVI_OPENSSL (absolute, from the vkt-locked config) IS honored: this wrapper logs argv+stdin size
+# and hands the spooled seed to the real openssl - the log proves key_check went through it.
+cat > "$DISK/wropenssl" <<'EOF'
+#!/bin/sh
+PATH=/usr/bin:/bin; export PATH; TMPDIR=$(dirname "$0"); export TMPDIR   # spool and log stay in the test dir
+f=$(mktemp); trap 'rm -f "$f"' EXIT INT TERM   # the spooled 32-byte seed must not outlive the run
+cat > "$f"; wc -c < "$f" > "${0}.log"
+/usr/bin/openssl "$@" < "$f"; rc=$?; rm -f "$f"; exit $rc
+EOF
+chmod 700 "$DISK/wropenssl"
+cp "$SVI_CONF" "$DISK/conf.bak2"
+echo "SVI_OPENSSL=$DISK/wropenssl" >> "$SVI_CONF"
+t  "SVI_OPENSSL (absolute, trusted config): key_check uses it" sh -c "rm -f '$DISK'/*-plant-hit; [ \"\$(env PATH='$DISK/fakebin:'\"\$PATH\" '$SVI' pubkey 2>/dev/null)\" = '$PK' ] && [ -s '$DISK/wropenssl.log' ] && ! ls '$DISK'/*-plant-hit >/dev/null 2>&1"
+cp "$DISK/conf.bak2" "$SVI_CONF"
+rm -f "$U" "$DISK/pk.fake" "$DISK/wropenssl.log" "$DISK/conf.bak2" \
+      "$DISK/openssl-plant-hit" "$DISK/env-plant-hit" "$DISK/od-plant-hit" "$DISK"/tmp.*  # seeds, canaries, spools
 
 # --- verify / passwd
 t  "verify: all sealed files open" pty "$P" "$SVI" verify

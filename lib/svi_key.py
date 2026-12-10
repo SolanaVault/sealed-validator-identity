@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Solana keypair helper for svi. Standard library + the openssl CLI only.
 
-  svi_key.py check FILE            print the pubkey of a Solana keypair file; exit 2 if FILE is not
-                                   a keypair, 3 if its private and public halves do not match
+  svi_key.py check FILE [--openssl PATH]
+                                   print the pubkey of a Solana keypair file; exit 2 if FILE is not
+                                   a keypair, 3 if its private and public halves do not match;
+                                   --openssl names the binary by absolute path (test callers; svi
+                                   itself never runs this - see the fixed paths in bin/svi)
   svi_key.py audit [--expect PK] [--ram-ok PATH] [--exclude DIR]... PATH...
                                    list every Solana keypair file under PATH
 
@@ -50,9 +53,31 @@ def parse(data: bytes):
     return bytes(j)
 
 
-def derive_pub(seed: bytes) -> bytes:
-    r = subprocess.run(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
-                       input=PKCS8_ED25519 + seed, capture_output=True, check=False)
+# openssl candidates, by absolute path only: the seed-on-pipe consumer must never be found through
+# PATH (a plantable dir early in it would eat the seed). vkt integrity-pins and change-watches
+# these paths. Callers (tests, and bin/svi if it ever derives) pass an explicit absolute path, the
+# way svi's own key checks do with OPENSSL_BIN from its trusted, vkt-locked config.
+OPENSSL_CANDIDATES = ("/usr/bin/openssl", "/usr/local/bin/openssl")
+
+
+def resolve_openssl(path=None) -> str:
+    """Absolute openssl to run: explicit absolute `path` wins, else the first executable candidate,
+    else the canonical one so a missing binary fails loudly instead of resolving via PATH."""
+    if path and os.path.isabs(path):
+        return path
+    for c in OPENSSL_CANDIDATES:
+        if os.access(c, os.X_OK):
+            return c
+    return OPENSSL_CANDIDATES[0]
+
+
+def derive_pub(seed: bytes, openssl_bin: str = OPENSSL_CANDIDATES[0]) -> bytes:
+    # openssl gets a sanitized environment (a bare LANG, not even a PATH: the binary is named by
+    # absolute path, so nothing is looked up) and the seed reaches it on a pipe (stdin), never a
+    # file - OPENSSL_CONF/OPENSSL_MODULES/OPENSSL_DIR cannot steer it either, like `$ENV_BIN -i`
+    # in svi's bash key_check.
+    r = subprocess.run([openssl_bin, "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                       input=PKCS8_ED25519 + seed, capture_output=True, check=False, env={"LANG": "C"})
     if r.returncode != 0 or len(r.stdout) != 44 or not r.stdout.startswith(SPKI_ED25519):
         raise RuntimeError("openssl could not derive an Ed25519 public key: "
                            + r.stderr.decode(errors="replace").strip())
@@ -64,12 +89,12 @@ def read_small(path: str):
         return f.read(MAX_SIZE + 1)
 
 
-def cmd_check(path: str) -> int:
+def cmd_check(path: str, openssl_bin=None) -> int:
     kp = parse(read_small(path))
     if kp is None:
         print(f"{path}: not a Solana keypair file (expected a JSON array of 64 numbers)", file=sys.stderr)
         return 2
-    if derive_pub(kp[:32]) != kp[32:]:
+    if derive_pub(kp[:32], resolve_openssl(openssl_bin)) != kp[32:]:
         print(f"{path}: private and public halves do not match - damaged or edited keypair", file=sys.stderr)
         return 3
     print(b58(kp[32:]))
@@ -159,7 +184,18 @@ def cmd_audit(args) -> int:
 
 def main(argv) -> int:
     if len(argv) >= 2 and argv[0] == "check":
-        return cmd_check(argv[1])
+        path = openssl = None
+        rest = argv[1:]
+        while rest:
+            a, rest = rest[0], rest[1:]
+            if a == "--openssl":
+                openssl = rest.pop(0) if rest else ""
+            elif path is None:
+                path = a
+        if not path:
+            print(__doc__, file=sys.stderr)
+            return 64
+        return cmd_check(path, openssl or None)
     if argv and argv[0] == "audit":
         return cmd_audit(argv[1:])
     print(__doc__, file=sys.stderr)
