@@ -36,6 +36,8 @@ SVI_DIR=$DISK/sealed
 SVI_RUN=$RAM/svi
 SVI_OWNER=$(id -un)
 SVI_ATTEST=off
+# hosts that carry a vkt install must stay green too (the gate's own cases come below)
+SVI_ALLOW_NO_VKT=1
 EOF
 export SVI_CONF=$DISK/svi.conf
 U=$RAM/svi/identity.json UT=$RAM/svi/cherry-api-token
@@ -243,6 +245,46 @@ tf "attest: an unknown setting is refused" pty "$P2" "$SVI" unseal identity
 attest off
 t  "attest=off: never asks" pty "$P2" "$SVI" unseal identity
 "$SVI" wipe >/dev/null
+
+# --- the armed-guard gate (0.3.3): an installed guard must answer ok+armed+enforce on its ctl
+# socket before ANY passphrase prompt; every failure closes the gate. The probe binary/sock come
+# from the conf (SVI_VKT_BIN/SVI_VKT_CTL, file-only) so non-root tests can drive them. The flows
+# `need` age before the gate runs, so these cases only apply where age exists.
+if command -v age >/dev/null 2>&1; then
+  printf '#!/bin/sh\nexit 0\n' > "$DISK/vkt-here"; chmod 700 "$DISK/vkt-here"   # only -x matters: svi never runs it
+  grep -v '^SVI_ALLOW_NO_VKT' "$SVI_CONF" > "$DISK/gate-deny.conf"
+  { echo "SVI_VKT_BIN=$DISK/vkt-here"; echo "SVI_VKT_CTL=$DISK/no-daemon-ctl"; } >> "$DISK/gate-deny.conf"
+  tf "gate: guard present, ctl silent -> refused before the prompt" \
+    env SVI_CONF=$DISK/gate-deny.conf python3 "$PTY" "$P2" -- "$SVI" unseal identity
+  saw "  ... the fail-closed message" "guard not armed"
+  saw "  ... and no prompt was answered" "pty answered 0"
+python3 -I - "$DISK/ctl-live" <<'EOF' &
+import json, os, socket, sys, threading, time
+path = sys.argv[1]
+try: os.unlink(path)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(path); srv.listen(8)
+def serve():
+    while True:
+        try: c, _ = srv.accept()
+        except OSError: return
+        try:
+            c.settimeout(5); c.recv(4096)
+            c.sendall((json.dumps({"ok": True, "armed": True, "enforce": True}) + "\n").encode())
+        except Exception: pass
+        finally: c.close()
+threading.Thread(target=serve, daemon=True).start()
+time.sleep(120)
+EOF
+  CTLPID=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$DISK/ctl-live" ] && break; sleep 0.1; done
+  grep -v '^SVI_ALLOW_NO_VKT' "$SVI_CONF" > "$DISK/gate-ok.conf"
+  { echo "SVI_VKT_BIN=$DISK/vkt-here"; echo "SVI_VKT_CTL=$DISK/ctl-live"; } >> "$DISK/gate-ok.conf"
+  t "gate: ctl answers ok+armed+enforce -> prompt, unseal" \
+    env SVI_CONF=$DISK/gate-ok.conf python3 "$PTY" "$P2" -- "$SVI" unseal identity
+  kill "$CTLPID" 2>/dev/null; wait "$CTLPID" 2>/dev/null
+  "$SVI" wipe >/dev/null
+fi
 
 echo "-- $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

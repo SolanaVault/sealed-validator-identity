@@ -21,7 +21,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.2
+SVI_VERSION=0.3.3
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -35,6 +35,7 @@ fixedbin(){ local c; for c in "/usr/bin/$1" "/bin/$1"; do [[ -x $c ]] && { echo 
 RB=$(fixedbin readlink)
 SELF=$("$RB" -f "$0")
 ENV_BIN=$(fixedbin env); OD_BIN=$(fixedbin od); TR_BIN=$(fixedbin tr); STAT_BIN=$(fixedbin stat)
+RP=$(fixedbin realpath)   # canonicaliser for absbin() below (coreutils, same fixed-dirs rule)
 ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
 KEYPY=$ROOT/lib/svi_key.py
 # vkt's script rule checks which NAMEs svi's environment holds when the key is opened and denies
@@ -71,14 +72,18 @@ sanitize_env ${1+"$@"}
 # these settings arrive only from the config (README: config is data); the environment must never
 # supply them, not even via the sanitize fast path (defense deeper than the keep-list omitting
 # them). SVI_CONF stays the one documented environment override and is NOT unset here.
-unset SVI_RECIPIENT SVI_PUBKEY SVI_DIR SVI_RUN SVI_OWNER SVI_ATTEST SVI_OPENSSL
+unset SVI_RECIPIENT SVI_PUBKEY SVI_DIR SVI_RUN SVI_OWNER SVI_ATTEST SVI_OPENSSL SVI_ALLOW_NO_VKT SVI_VKT_BIN SVI_VKT_CTL
+# the temp/trap/suffix globals below must never arrive from the caller either (same reasoning as
+# above, for the sanitize fail-open path): TMPF is what the EXIT trap shreds, OUTTMP what it
+# removes, and MKEY/RND would steer the cleanup trap and the temp names
+unset TMPF MKEY OUTTMP RND
 SVI_CONF=${SVI_CONF:-/etc/svi/svi.conf}
 # The config is read as KEY=VALUE lines, never run as shell code: who can write it must not be able
 # to run code inside svi. (vkt also refuses the key to an svi started with SVI_* in its environment.)
 read_conf(){ local k v
   [ -r "$SVI_CONF" ] || return 0
   while IFS='=' read -r k v; do
-    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST|SVI_OPENSSL) ;; *) continue ;; esac
+    case "$k" in SVI_RECIPIENT|SVI_PUBKEY|SVI_DIR|SVI_RUN|SVI_OWNER|SVI_ATTEST|SVI_OPENSSL|SVI_ALLOW_NO_VKT|SVI_VKT_BIN|SVI_VKT_CTL) ;; *) continue ;; esac
     v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"}
     case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
     printf -v "$k" '%s' "$v"
@@ -91,6 +96,9 @@ SVI_PUBKEY=${SVI_PUBKEY:-}
 SVI_RECIPIENT=${SVI_RECIPIENT:-}
 SVI_ATTEST=${SVI_ATTEST:-ask}       # ask | require | off: see attest_gate
 SVI_OPENSSL=${SVI_OPENSSL:-}    # optional absolute openssl path from the config; see OPENSSL_BIN
+SVI_ALLOW_NO_VKT=${SVI_ALLOW_NO_VKT:-0}  # 1 = skip guard_gate; config file ONLY (unset above first)
+SVI_VKT_BIN=${SVI_VKT_BIN:-}             # DIAGNOSTIC (config file only): guard-installed probe path; empty = the two standard ones
+SVI_VKT_CTL=${SVI_VKT_CTL:-/run/vkt/ctl} # DIAGNOSTIC (config file only): the guard's ctl socket guard_gate queries
 MASTER=$SVI_DIR/master.age
 # the seed pipe's consumer, resolved ONCE, absolute, never through PATH (above pinning PATH is not
 # enough: PATH lists /usr/local/bin before /usr/bin, and a plantable dir that early in it - an
@@ -107,6 +115,56 @@ fi
 die(){ echo "svi: $*" >&2; exit 1; }
 warn(){ echo "svi: WARNING: $*" >&2; }
 keypy(){ python3 -I "$KEYPY" "$@"; }   # audit only: python never reads an unsealed key
+
+# Integrity-relevant helpers that were invoked BY NAME on secret-adjacent paths, resolved ONCE at
+# startup through the same fixed-dirs-then-PATH rule as openssl above (command -v, canonicalised
+# via realpath; vkt >= 0.4.0 integrity-locks the real inodes, so no later PATH lookup can steer
+# them either): mv publishes the plaintext identity and the sealed files, readlink carries seal's
+# "is this an unsealed copy" symlink refusal, install makes the secret dirs and modes, findmnt and
+# swapon alone answer the ram_ok gate (a lying pair gets the key onto disk with swap enabled), rm
+# is shred_f's fallback and the sealed-file cleanup, cat reads the boot id the attest gate trusts,
+# shred the RAM wipes (vkt locks that inode either way - absolutized trivially). A needed one
+# missing must stop svi at startup, not midway through an unseal. Audited and deliberately left by
+# NAME (purely cosmetic: a plant there can lie about output or waste effort, but never opens,
+# publishes or gates the secret): basename hostname uptime date sleep id cmp head touch chmod
+# chown grep sed fstrim - and age/age-keygen, whose exact NAMES vkt's fanotify/allow rules match
+# (the seed pipe's env/od/tr/stat/openssl stay pinned as in 0.3.1, untouched).
+absbin(){ local c p q
+  # fixed dirs first (util-linux tools like swapon live in /usr/sbin, which the seed-pipe rule
+  # above does not list); command -v + realpath only as the final spec-mandated fallback
+  for c in "/usr/bin/$1" "/bin/$1" "/usr/sbin/$1" "/sbin/$1"; do
+    [ -x "$c" ] && { q=$("$RP" -f "$c" 2>/dev/null) || q=$c; printf '%s\n' "$q"; return 0; }; done
+  p=$(command -v "$1" 2>/dev/null) || return 1
+  [ -x "$p" ] || return 1
+  q=$("$RP" -f "$p" 2>/dev/null) && printf '%s\n' "$q" || printf '%s\n' "$p"; }
+MV_BIN=$(absbin mv)             || die "mv is not installed (Debian/Ubuntu: apt install coreutils)"
+READLINK_BIN=$(absbin readlink) || die "readlink is not installed (Debian/Ubuntu: apt install coreutils)"
+INSTALL_BIN=$(absbin install)   || die "install is not installed (Debian/Ubuntu: apt install coreutils)"
+FINDMNT_BIN=$(absbin findmnt)   || die "findmnt is not installed (Debian/Ubuntu: apt install util-linux)"
+SWAPON_BIN=$(absbin swapon)     || die "swapon is not installed (Debian/Ubuntu: apt install util-linux)"
+RM_BIN=$(absbin rm)             || die "rm is not installed (Debian/Ubuntu: apt install coreutils)"
+CAT_BIN=$(absbin cat)           || die "cat is not installed (Debian/Ubuntu: apt install coreutils)"
+SHRED_BIN=$(absbin shred)       || die "shred is not installed (Debian/Ubuntu: apt install coreutils)"
+
+# Temps in SVI_RUN were guessable (.unseal.$$ = PID): anyone who could create one there before
+# vkt armed could plant a FIFO (age -d then blocks) or a symlink (age -o follows: overwrite ANY
+# file as root). The name now carries a random suffix, once per command (openssl rand, the seed
+# pipe's resolved binary, else urandom through od|tr), AND every temp is created EXCLUSIVELY
+# beforehand (O_EXCL via set -C; mode 600 via the umask) which age -o then writes into - age's
+# own open is O_TRUNC, never O_EXCL. Under vkt >= 0.4.0 both halves are moot (untrusted creates
+# in /run/svi are kernel-refused) - they stay for the disarmed boot and for boxes overriding
+# guard_gate, and shell redirection is used (bash builtin: svi's own trusted opens, never a
+# PATH-found mktemp whose open an untrusted name would perform).
+set_RND(){ local r
+  r=$("$ENV_BIN" -i LANG=C "$OPENSSL_BIN" rand -hex 4 2>/dev/null) || r=""
+  [[ $r =~ ^[0-9a-f]{8}$ ]] || r=$("$OD_BIN" -An -tx1 -N4 </dev/urandom 2>/dev/null | "$TR_BIN" -d ' \n') || r=""
+  [[ $r =~ ^[0-9a-f]{8}$ ]] || die "cannot draw random bytes for temp names (openssl and od both failed)"
+  RND=$r; }
+create_excl(){ (set -C; : >"$1") 2>/dev/null || die "refusing pre-existing temp $1"; }
+# temp_in_run VAR PREFIX: VAR=/run/svi/.PREFIX.PID.RND, created exclusively
+temp_in_run(){ local -n _out=$1; local f=$SVI_RUN/.$2.$$
+  [ -n "${RND:-}" ] || set_RND; f=$f.$RND   # one draw per command; RND unset at startup (above)
+  create_excl "$f"; _out=$f; }
 
 # Solana keypair check in bash + openssl, so the unsealed key is only ever opened by svi itself
 # (a guard like vkt then has a small, fixed set of programs to trust). Prints the pubkey; exit 2:
@@ -160,19 +218,19 @@ sealed_names(){ local f n
 # Plaintext may only be written to RAM: the directory must be on tmpfs/ramfs and no swap may be
 # active that could page it to disk (zram swap is RAM and allowed). Prints the reason on failure.
 ram_ok(){ local d=$1 t s
-  t=$(findmnt -no FSTYPE --target "$d" 2>/dev/null | head -1)
+  t=$("$FINDMNT_BIN" -no FSTYPE --target "$d" 2>/dev/null | head -1)
   case "$t" in tmpfs|ramfs) ;; *) echo "$d is on '${t:-unknown}', not tmpfs/ramfs"; return 1 ;; esac
-  for s in $(swapon --noheadings --show=NAME 2>/dev/null); do
+  for s in $("$SWAPON_BIN" --noheadings --show=NAME 2>/dev/null); do
     case "$s" in /dev/zram*) ;; *) echo "swap is active on $s: RAM pages could be written to disk (swapoff it, or use zram)"; return 1 ;; esac
   done; return 0; }
 
 prep_run(){ local why
   why=$(ram_ok "$(dirname "$SVI_RUN")") || die "refusing: $why"
-  install -d -m 700 "$SVI_RUN"
+  "${INSTALL_BIN}" -d -m 700 "$SVI_RUN"
   why=$(ram_ok "$SVI_RUN") || die "refusing: $why"
   [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$SVI_RUN"; }
 
-shred_f(){ [ -e "$1" ] || return 0; shred -u "$1" 2>/dev/null || rm -f "$1"; [ ! -e "$1" ]; }
+shred_f(){ [ -e "$1" ] || return 0; "${SHRED_BIN}" -u "$1" 2>/dev/null || "${RM_BIN}" -f "$1"; [ ! -e "$1" ]; }
 check_pub(){ [ -z "$SVI_PUBKEY" ] || [ "$1" = "$SVI_PUBKEY" ]; }
 need_master(){ [ -f "$MASTER" ] || die "no master key at $MASTER (run: svi init)"
   [ -n "$SVI_RECIPIENT" ] || die "SVI_RECIPIENT is not set in $SVI_CONF (svi init writes it)"; }
@@ -185,7 +243,7 @@ need_master(){ [ -f "$MASTER" ] || die "no master key at $MASTER (run: svi init)
 # The note is no proof (root on the server can write it too): it makes sure a person decides.
 # SVI_ATTEST=ask: without a check, type "unchecked" to go on; require: refuse; off: never ask.
 ATTESTED=$SVI_RUN/.attested
-boot_id(){ cat /proc/sys/kernel/random/boot_id; }
+boot_id(){ "$CAT_BIN" /proc/sys/kernel/random/boot_id; }
 attest_gate(){ local ans host
   case "$SVI_ATTEST" in off) return 0 ;; ask|require) ;; *) die "SVI_ATTEST must be ask, require or off (is '$SVI_ATTEST')" ;; esac
   [ -f "$ATTESTED" ] && [ "$(head -1 "$ATTESTED")" = "$(boot_id)" ] && return 0
@@ -201,6 +259,34 @@ attest_gate(){ local ans host
   [ "$ans" = unchecked ] || die "not unsealing. Run the check, then try again."
   prep_run; printf '%s\nunchecked %s by %s\n' "$(boot_id)" "$(date -u +%FT%TZ)" "${SUDO_USER:-$(id -un)}" > "$ATTESTED"; }
 
+# Secret-revealing operator moments (unseal, passwd, init, verify: passphrase into age, key into
+# RAM) happen only under an ARMED guard: vkt >= 0.4.0 is what kernel-refuses untrusted creates and
+# opens around the key dir and turns its fanotify-allowed processes into BPF-trusted writers -
+# without it the pinned paths and random temps are hopes, not guarantees. No guard binary
+# installed -> nothing to demand: skip and never touch the socket. One installed -> ask the DAEMON
+# directly on its ctl socket: `vkt status` prints human text ("armed           True"), so the
+# CLI is not worth exec-ing at all - this sends the same {"cmd":"status"} the CLI sends and
+# requires ok && armed && enforce in the JSON answer. ANY failure closes the gate: no socket
+# file, no daemon listening, refused connect, timeout, garbage, dead python3 (the cmd_* `need`
+# lines name python3 first so a missing one says "not installed", not "guard not armed"). The
+# SVI_VKT_BIN/SVI_VKT_CTL knobs only shift the probe for diagnostics from the (vkt-locked, mode
+# 600) config file - the environment is stripped first. SVI_ALLOW_NO_VKT=1, config file only,
+# is the sole skip channel and is said out loud.
+guard_gate(){ local vb=${SVI_VKT_BIN:-} v
+  if [ "$SVI_ALLOW_NO_VKT" = 1 ]; then warn "SVI_ALLOW_NO_VKT=1 in $SVI_CONF: going on without a checked guard"; return 0; fi
+  [ -n "$vb" ] || for v in /usr/local/sbin/vkt /usr/bin/vkt; do [ -x "$v" ] && { vb=$v; break; }; done
+  [ -n "$vb" ] || return 0                          # guard not even installed: skip, no socket talk
+  python3 -I -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3)
+try:
+    s.connect(sys.argv[1])
+    s.sendall(b"{\"cmd\": \"status\"}\n")
+    d = json.loads(s.makefile().readline() or "{}")
+except Exception:
+    sys.exit(1)                                     # no socket, no daemon, timeout, garbage
+sys.exit(0 if d.get("ok") and d.get("armed") and d.get("enforce") else 1)' "$SVI_VKT_CTL" \
+    || die "guard not armed; refusing to unseal into an unguarded box (set SVI_ALLOW_NO_VKT=1 in $SVI_CONF to override)"; }
+
 cmd_attested(){ local bid=${1:-} h=${2:-}
   [[ "$bid" =~ ^[0-9a-f-]{32,36}$ ]] || die "usage: svi attested BOOT_ID [LIST_HASH]"
   [[ "$h" =~ ^[0-9a-f]{0,64}$ ]] || die "bad list hash"
@@ -211,38 +297,48 @@ cmd_attested(){ local bid=${1:-} h=${2:-}
 # master key: decrypt into RAM once per command (one passphrase prompt), shred on exit
 MKEY=""
 open_master(){ [ -n "$MKEY" ] && return 0
-  need_master; attest_gate; prep_run; MKEY=$SVI_RUN/.master.$$
-  trap 'shred_f "$MKEY" >/dev/null 2>&1; [ -n "${TMPF:-}" ] && shred_f "$TMPF" >/dev/null 2>&1; true' EXIT
+  need_master; attest_gate; prep_run; temp_in_run MKEY master
+  # OUTTMP: cmd_seal's unpublished $out.tmp - a wrong passphrase at this prompt must not leave
+  # it behind (the exclusive creation would then block every later seal of that name)
+  trap 'shred_f "$MKEY" >/dev/null 2>&1; [ -n "${TMPF:-}" ] && shred_f "$TMPF" >/dev/null 2>&1; \
+        [ -n "${OUTTMP:-}" ] && "${RM_BIN}" -f "$OUTTMP"; true' EXIT
   echo "passphrase for $MASTER:" >&2
   age -d -o "$MKEY" "$MASTER" || die "wrong passphrase or damaged $MASTER"
   [ "$(age-keygen -y "$MKEY")" = "$SVI_RECIPIENT" ] || die "$MASTER does not match SVI_RECIPIENT in $SVI_CONF"; }
 
 set_conf(){ local k=$1 v=$2
-  install -d -m 700 "$(dirname "$SVI_CONF")"; touch "$SVI_CONF"; chmod 600 "$SVI_CONF"
+  "${INSTALL_BIN}" -d -m 700 "$(dirname "$SVI_CONF")"; touch "$SVI_CONF"; chmod 600 "$SVI_CONF"
   if grep -q "^$k=" "$SVI_CONF"; then sed -i "s|^$k=.*|$k=$v|" "$SVI_CONF"; else echo "$k=$v" >>"$SVI_CONF"; fi; }
 
-cmd_init(){ local tmp rcp
-  need age age-keygen shred
+cmd_init(){ local tmp rcp chk
+  need age age-keygen shred python3          # python3: guard_gate's probe (name it, do not let it surface as "guard not armed")
   [ ! -e "$MASTER" ] || die "$MASTER already exists (svi passwd changes the passphrase)"
-  prep_run; install -d -m 700 "$SVI_DIR"
-  tmp=$SVI_RUN/.newmaster.$$; TMPF=$tmp
-  trap 'shred_f "$TMPF" >/dev/null 2>&1; rm -f "$MASTER.tmp"; true' EXIT
+  guard_gate
+  prep_run; "${INSTALL_BIN}" -d -m 700 "$SVI_DIR"
+  temp_in_run tmp newmaster; TMPF=$tmp
+  trap 'shred_f "$TMPF" >/dev/null 2>&1; "${RM_BIN}" -f "$MASTER.tmp"; true' EXIT
   age-keygen -o "$tmp" 2>/dev/null; rcp=$(age-keygen -y "$tmp")
   echo "Choose the svi passphrase: 6+ random words or 20+ random characters. Anyone who copies the"
   echo "sealed files can try passphrases offline forever. Store it outside this server."
   echo "(An empty answer makes age generate one; it is then shown once - write it down.)"
+  # a planted MASTER.tmp is refused here (trap set earlier, so its rm also CLEARS that plant: fine,
+  # those are only the planter's bytes - the real $MASTER is only ever replaced by the mv below)
+  create_excl "$MASTER.tmp"
   age -p -o "$MASTER.tmp" "$tmp" || die "age failed; nothing written"
   echo "Type the passphrase once more to verify:"
-  local chk=$SVI_RUN/.chk.$$
+  temp_in_run chk chk
   if ! age -d -o "$chk" "$MASTER.tmp" || ! cmp -s "$chk" "$tmp"; then shred_f "$chk"; die "verification failed (wrong passphrase?); nothing written"; fi
-  shred_f "$chk"; mv "$MASTER.tmp" "$MASTER"; chmod 600 "$MASTER"
+  shred_f "$chk"; "${MV_BIN}" "$MASTER.tmp" "$MASTER"; chmod 600 "$MASTER"
   set_conf SVI_RECIPIENT "$rcp"
   echo "master key: $MASTER  (recipient $rcp, written to $SVI_CONF)"
   echo "next: svi seal /path/to/identity.json"; }
 
 cmd_seal(){ local in="" name=identity rmplain=0 pk out
   while [ $# -gt 0 ]; do case "$1" in
-    --secret) name=${2:?--secret needs a NAME}; valid_name "$name"; [ "$name" != identity ] || die "'identity' is the keypair: svi seal KEYPAIR"; shift 2 ;;
+    --secret) name=${2:?--secret needs a NAME}; valid_name "$name"; [ "$name" = identity.json ] && name=identity
+        [ "$name" != identity ] || die "'identity' is the keypair: svi seal KEYPAIR"
+        [ "$name" != master ] || die "master is svi's master key: its sealed file is not a secret slot"
+        shift 2 ;;
     --remove-plaintext) rmplain=1; shift ;;
     -*) die "seal: unknown option $1" ;;
     *) [ -z "$in" ] || die "seal: one file at a time"; in=$1; shift ;;
@@ -250,7 +346,7 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
   [ -n "$in" ] || die "usage: svi seal KEYPAIR | svi seal --secret NAME FILE   [--remove-plaintext]"
   need age openssl python3 shred; need_master
   [ -f "$in" ] || die "$in: no such file"
-  case "$(readlink -f "$in")/" in "$(readlink -f "$SVI_RUN")"/*) die "$in is an unsealed copy: it is sealed already" ;; esac
+  case "$("${READLINK_BIN}" -f "$in")/" in "$("${READLINK_BIN}" -f "$SVI_RUN")"/*) die "$in is an unsealed copy: it is sealed already" ;; esac
   [ -s "$in" ] || die "$in is empty"
   if [ "$name" = identity ]; then
     pk=$(key_check "$in") || die "$in is not a usable Solana keypair"
@@ -259,22 +355,24 @@ cmd_seal(){ local in="" name=identity rmplain=0 pk out
   fi
   out=$(sealed_of "$name")
   [ ! -e "$out" ] || die "$out already exists; svi never overwrites a sealed file - move it away first"
-  age -r "$SVI_RECIPIENT" -o "$out.tmp" "$in" || { rm -f "$out.tmp"; die "age failed; nothing written"; }
+  [ -n "${RND:-}" ] || set_RND
+  OUTTMP=$out.tmp.$RND; create_excl "$OUTTMP"   # random too: a fixed $out.tmp in SVI_DIR is plantable; open_master's EXIT trap removes it if we die unpublished
+  age -r "$SVI_RECIPIENT" -o "$OUTTMP" "$in" || { "${RM_BIN}" -f "$OUTTMP"; die "age failed; nothing written"; }
   if ((rmplain)); then   # before destroying the plaintext, prove the sealed file opens
-    open_master; TMPF=$SVI_RUN/.verify.$$
-    if ! age -d -i "$MKEY" -o "$TMPF" "$out.tmp" || ! cmp -s "$TMPF" "$in"; then rm -f "$out.tmp"; die "verification failed; nothing written"; fi
+    open_master; temp_in_run TMPF verify
+    if ! age -d -i "$MKEY" -o "$TMPF" "$OUTTMP" || ! cmp -s "$TMPF" "$in"; then "${RM_BIN}" -f "$OUTTMP"; die "verification failed; nothing written"; fi
     shred_f "$TMPF"; fi
-  mv "$out.tmp" "$out"; chmod 600 "$out"
+  "${MV_BIN}" "$OUTTMP" "$out"; chmod 600 "$out"; OUTTMP=""
   echo "sealed: $name -> $out${pk:+  ($pk)}"
   if ((rmplain)); then remove_plain "$in"
   else echo "next: keep a copy of $SVI_DIR off this server; remove the plaintext: svi seal ... --remove-plaintext, or"
-       echo "      shred -u $in && fstrim -v $(findmnt -no TARGET --target "$in" | head -1)"; fi; }
+       echo "      shred -u $in && fstrim -v $("$FINDMNT_BIN" -no TARGET --target "$in" | head -1)"; fi; }
 
 # shred, then TRIM the filesystem. SSDs remap writes, so shred's overwrite lands on new flash cells
 # and the old ones keep the data until the drive erases them; TRIM tells the drive (through md RAID
 # too) those blocks are free, so it returns zeros for them and erases them. Best effort, not forensic.
 remove_plain(){ local f=$1 mp
-  mp=$(findmnt -no TARGET --target "$f" | head -1)
+  mp=$("$FINDMNT_BIN" -no TARGET --target "$f" | head -1)
   shred_f "$f" || die "could not remove $f"
   echo "removed $f (shred)"
   if command -v fstrim >/dev/null && fstrim "$mp" 2>/dev/null; then
@@ -283,30 +381,32 @@ remove_plain(){ local f=$1 mp
   echo "Neither step is a forensic guarantee: count the time the plaintext spent on disk as exposure."; }
 
 unseal_one(){ local name=$1 src dst pk
+  [ "$name" = identity.json ] && name=identity     # the file name is the identity's alias: same gates
   src=$(sealed_of "$name"); dst=$(plain_of "$name")
   [ -f "$src" ] || die "nothing sealed under the name '$name' ($src)"
   if [ -e "$dst" ]; then echo "already unsealed: $name -> $dst"; return 0; fi
-  TMPF=$SVI_RUN/.unseal.$$
+  temp_in_run TMPF unseal
   age -d -i "$MKEY" -o "$TMPF" "$src" || die "could not decrypt $src"
   if [ "$name" = identity ]; then
     pk=$(key_check "$TMPF") || die "$src does not contain a usable Solana keypair"
     check_pub "$pk" || die "$src holds $pk, not SVI_PUBKEY $SVI_PUBKEY - refusing"; fi
   chmod 600 "$TMPF"; [ "$SVI_OWNER" = "$(id -un)" ] || chown "$SVI_OWNER:" "$TMPF"
-  mv "$TMPF" "$dst"; TMPF=""
+  "${MV_BIN}" "$TMPF" "$dst"; TMPF=""
   echo "unsealed: $name -> $dst${pk:+  ($pk)}"; }
 
 cmd_unseal(){ local names=("$@") n todo=()
   need age age-keygen openssl python3 shred
   [ ${#names[@]} -gt 0 ] || mapfile -t names < <(sealed_names)
   [ ${#names[@]} -gt 0 ] || die "nothing sealed in $SVI_DIR"
-  for n in "${names[@]}"; do valid_name "$n"; [ -e "$(plain_of "$n")" ] || todo+=("$n"); done
-  if [ ${#todo[@]} -gt 0 ]; then open_master; fi
+  for n in "${names[@]}"; do valid_name "$n"; [ "$n" = identity.json ] && n=identity
+    [ -e "$(plain_of "$n")" ] || todo+=("$n"); done
+  if [ ${#todo[@]} -gt 0 ]; then guard_gate; open_master; fi   # prompt only under the armed guard
   for n in "${names[@]}"; do unseal_one "$n"; done
   echo "(RAM only: gone on reboot or svi wipe)"; }
 
 cmd_wipe(){ local names=("$@") n f
   [ ${#names[@]} -gt 0 ] || { mapfile -t names < <(sealed_names); [ -e "$SVI_RUN/identity.json" ] && names+=(identity); }
-  for n in "${names[@]}"; do valid_name "$n"; f=$(plain_of "$n")
+  for n in "${names[@]}"; do valid_name "$n"; [ "$n" = identity.json ] && n=identity; f=$(plain_of "$n")
     [ -e "$f" ] || continue; shred_f "$f" || die "could not remove $f"; echo "wiped: $n"; done
   for f in "$SVI_RUN"/.unseal.* "$SVI_RUN"/.verify.* "$SVI_RUN"/.master.* "$SVI_RUN"/.chk.* "$SVI_RUN"/.newmaster.*; do
     [ -e "$f" ] && shred_f "$f"; done
@@ -320,7 +420,7 @@ cmd_status(){ local rc=0 pk why n f
   if why=$(ram_ok "$(dirname "$SVI_RUN")"); then echo "ram:      $(dirname "$SVI_RUN") is RAM, no disk swap"
   else echo "ram:      PROBLEM: $why"; rc=1; fi
   for n in $(sealed_names); do f=$(plain_of "$n")
-    if [ -e "$f" ]; then printf '  %-24s unsealed  %s (%s)\n' "$n" "$f" "$(stat -c '%U %a' "$f")"
+    if [ -e "$f" ]; then printf '  %-24s unsealed  %s (%s)\n' "$n" "$f" "$("$STAT_BIN" -c '%U %a' "$f")"
     else printf '  %-24s sealed\n' "$n"; fi; done
   f=$(plain_of identity)
   if [ -e "$f" ]; then
@@ -329,7 +429,8 @@ cmd_status(){ local rc=0 pk why n f
   return "$rc"; }
 
 cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk=""
-  while [ $# -gt 0 ]; do case "$1" in --timeout) timeout=${2:?}; shift 2 ;; *) name=$1; valid_name "$name"; shift ;; esac; done
+  while [ $# -gt 0 ]; do case "$1" in --timeout) timeout=${2:?}; shift 2 ;; *) name=$1; valid_name "$name"
+        [ "$name" = identity.json ] && name=identity; shift ;; esac; done
   f=$(plain_of "$name"); t0=$(date +%s)
   until [ -e "$f" ] && { [ "$name" != identity ] || { pk=$(key_check "$f" 2>/dev/null) && check_pub "$pk"; }; }; do
     ((n % 60 == 0)) && echo "svi: waiting for '$name' to be unsealed at $f (run: svi unseal)" >&2
@@ -338,22 +439,24 @@ cmd_wait(){ local name=identity timeout=0 t0 n=0 f pk=""
   echo "svi: $name is unsealed${pk:+ ($pk)}"; }
 
 cmd_verify(){ local n src
-  need age age-keygen openssl python3; open_master
+  # verify is a passphrase moment too: it opens the master and writes .verify.* temps
+  need age age-keygen openssl python3; guard_gate; open_master
   for n in $(sealed_names); do src=$(sealed_of "$n")
     if [ "$n" = identity ]; then
-      TMPF=$SVI_RUN/.verify.$$; age -d -i "$MKEY" -o "$TMPF" "$src" || die "$n: does not open"
+      temp_in_run TMPF verify; age -d -i "$MKEY" -o "$TMPF" "$src" || die "$n: does not open"
       key_check "$TMPF" >/dev/null || die "$n: not a usable keypair"; shred_f "$TMPF"
     else age -d -i "$MKEY" "$src" >/dev/null || die "$n: does not open"; fi
     echo "ok: $n"; done; }
 
 cmd_passwd(){ local chk
-  need age age-keygen; open_master
+  need age age-keygen python3; guard_gate; open_master   # prompts only under the armed guard
   echo "Choose the NEW passphrase:"
-  age -p -o "$MASTER.new" "$MKEY" || { rm -f "$MASTER.new"; die "age failed; passphrase unchanged"; }
+  create_excl "$MASTER.new"
+  age -p -o "$MASTER.new" "$MKEY" || { "${RM_BIN}" -f "$MASTER.new"; die "age failed; passphrase unchanged"; }
   echo "Type the NEW passphrase once more to verify:"
-  chk=$SVI_RUN/.chk.$$; TMPF=$chk
-  if ! age -d -o "$chk" "$MASTER.new" || ! cmp -s "$chk" "$MKEY"; then rm -f "$MASTER.new"; die "verification failed; passphrase unchanged"; fi
-  shred_f "$chk"; mv "$MASTER.new" "$MASTER"
+  temp_in_run chk chk; TMPF=$chk
+  if ! age -d -o "$chk" "$MASTER.new" || ! cmp -s "$chk" "$MKEY"; then "${RM_BIN}" -f "$MASTER.new"; die "verification failed; passphrase unchanged"; fi
+  shred_f "$chk"; "${MV_BIN}" "$MASTER.new" "$MASTER"
   echo "passphrase changed. Replace your off-server copy of $MASTER too (the old copy opens with the old passphrase)."; }
 
 # the python scanner skips svi's own RAM directory (python never reads an unsealed key); svi
@@ -381,8 +484,10 @@ case "${1:-}" in
   audit) shift; cmd_audit "$@" ;;
   pubkey) f=$(plain_of identity); [ -e "$f" ] || { echo "svi: identity not unsealed (svi unseal)" >&2; exit 3; }
           pk=$(key_check "$f") && check_pub "$pk" || die "$f is not the expected keypair"; echo "$pk" ;;
-  path) valid_name "${2:?usage: svi path NAME}"; plain_of "$2" ;;
-  is-sealed) valid_name "${2:?usage: svi is-sealed NAME}"; [ -f "$(sealed_of "$2")" ] ;;
+  path) name=${2:?usage: svi path NAME}; valid_name "$name"; [ "$name" = identity.json ] && name=identity
+        plain_of "$name" ;;
+  is-sealed) name=${2:?usage: svi is-sealed NAME}; valid_name "$name"; [ "$name" = identity.json ] && name=identity
+        [ -f "$(sealed_of "$name")" ] ;;
   version|--version) echo "svi $SVI_VERSION" ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; exit 64 ;;
 esac

@@ -58,9 +58,15 @@ cleanup(){ [ "$local_" = 1 ] || $SSH -o ControlPath="$CM" -O exit "$host" >/dev/
 trap cleanup EXIT
 
 # what is fetched byte for byte: everything that touches the passphrase or the key, and the tools
-# the collecting script uses to compute checksums
+# the collecting script execs on the server (sha256sum/find/xargs/sort/grep, then lsblk awk head
+# sed journalctl dumpe2fs findmnt systemctl efibootmgr readlink cut cat uptime): hashed here too,
+# so a swapped one of those shows up as a checked difference instead of quietly deciding what
+# svi-collect reports. Paths that do not exist on the box are skipped by the loop below, exactly
+# like openssl's two candidate spots.
 RAW="/usr/local/sbin/svi /usr/local/sbin/vkt /usr/bin/age /usr/bin/age-keygen /usr/bin/sudo /usr/bin/bash
      /usr/bin/openssl /usr/local/bin/openssl /usr/bin/sha256sum /usr/bin/find /usr/bin/xargs /usr/bin/sort /usr/bin/grep /usr/sbin/sshd
+     /usr/bin/lsblk /usr/bin/awk /usr/bin/head /usr/bin/sed /usr/bin/journalctl /usr/sbin/dumpe2fs /usr/bin/findmnt
+     /usr/bin/systemctl /usr/sbin/efibootmgr /usr/bin/readlink /usr/bin/cut /usr/bin/cat /usr/bin/uptime
      /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 /usr/lib/x86_64-linux-gnu/libpam.so.0"
 DEEP="/boot/vmlinuz /boot/initrd.img"
 

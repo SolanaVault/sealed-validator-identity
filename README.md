@@ -73,7 +73,8 @@ it with your passphrase. Every secret is sealed *to the master's public half*, s
 passphrase at all. `svi unseal` asks once, opens the master in RAM, unseals all secrets and shreds
 the master copy again. `svi passwd` changes the passphrase without re-sealing anything.
 
-The validator identity is the secret named `identity`. svi checks that it's a real Solana keypair
+The validator identity is the secret named `identity` (the name `identity.json` is its alias and
+takes exactly the same paths and checks). svi checks that it's a real Solana keypair
 (its private half produces its public half) and, once `SVI_PUBKEY` is set (the first `seal` sets
 it), that it is **your** identity; it refuses any other key. Other secrets (`--secret NAME`) are
 opaque files: provider API tokens, a DoubleZero keypair, anything a tool reads from a file.
@@ -112,6 +113,11 @@ sudo svi wipe
 in `/etc/vkt/allow.d/`, the validator binaries have one already), or use `vkt disable` around the
 rare operation. vkt's `svi` preset allows only svi itself and the helpers svi starts directly (age,
 age-keygen, shred, cmp) — nothing can launder svi's key access into another command anymore.
+Since 0.3.3 the moments that type the passphrase (`unseal`, `passwd`, `init`, `verify`) also refuse
+to run when a vkt binary is installed but its daemon does not answer `ok`+`armed`+`enforce` on its
+ctl socket (`/run/vkt/ctl`, queried directly — the human-text `vkt status` CLI is not trusted and
+not run; anything but that JSON closes the gate) — `SVI_ALLOW_NO_VKT=1` in `/etc/svi/svi.conf`
+(file only, never the environment) is the override.
 
 ### Finding plaintext copies: `svi audit`
 
@@ -215,6 +221,8 @@ sudo svi init                                            # choose the passphrase
 | `SVI_RUN` | `/run/svi` | unsealed files; must be on tmpfs/ramfs |
 | `SVI_OWNER` | `root` | owner of the unsealed files: the user that reads them |
 | `SVI_ATTEST` | `ask` | after a reboot, before the passphrase: `ask`, `require` or `off` ([After a reboot](#after-a-reboot-check-before-you-unseal-svi-attest)) |
+| `SVI_ALLOW_NO_VKT` | `0` | `1` = let `unseal`/`passwd`/`init`/`verify` go on even when the installed vkt guard's ctl socket does not answer ok+armed+enforce. Read from this file only, never from the environment |
+| `SVI_VKT_BIN`, `SVI_VKT_CTL` | (standard) | DIAGNOSTIC: shift the guard-installed probe binary (empty = `/usr/local/sbin/vkt`, `/usr/bin/vkt`) and the ctl socket it queries (empty = `/run/vkt/ctl`); config file only |
 
 ## Moving an existing validator to svi
 
@@ -307,9 +315,13 @@ Treat the time a plaintext key spent on a disk as exposure that svi doesn't undo
   With `--remove-plaintext` it first opens the result with the passphrase and compares it byte for
   byte, and only then destroys the input. It never overwrites a sealed file.
 - `unseal` checks that the target directory is on tmpfs/ramfs and that no disk swap is active,
-  opens the master into RAM, decrypts each secret into a temporary file there, checks the identity
-  is a valid keypair matching `SVI_PUBKEY`, sets owner and mode 600, renames it into place, and
-  shreds the master copy. On any failure temporary files are shredded.
+  opens the master into RAM, decrypts each secret into a temporary file there — randomly named
+  (`.unseal.PID.RND`) and created *exclusively*, so no one can pre-plant a FIFO or symlink under
+  a guessed PID-based name — checks the identity is a valid keypair matching `SVI_PUBKEY`, sets
+  owner and mode 600, renames it into place, and shreds the master copy. On any failure temporary
+  files are shredded. The tools that publish the key (`mv`, `readlink`, `install`, `findmnt`,
+  `swapon`, `rm`, `shred`, `cat`) are resolved once at startup and run by absolute path, so a
+  planted PATH entry cannot lie the ram_ok gate open or redirect the publish.
 - Passphrases are only ever read by age from the terminal, never from arguments or the environment.
 - Sealed files are plain age files: `age -d -i master.age identity.json.age` opens one without svi
   (age asks for the passphrase of `master.age`).
@@ -329,6 +341,30 @@ tests/run.sh       # throwaway keypairs only; no root needed
 `svi-attest` has no automated test yet. `svi-attest record|check NAME --local` runs it against the
 machine it runs on (as root, through `sudo`) to try it out. That proves nothing about the machine:
 never use `--local` to decide whether to unseal.
+
+## Changelog
+
+- **0.3.3** (hardening for the vkt 0.4.0 era, no format changes):
+  - every RAM temp gets a random suffix (`.unseal.$$` → `.unseal.$$.<8 hex>`, drawn once per
+    command via the pinned openssl, falling back to urandom through od) **and** is created
+    exclusively right before `age -o` writes it — the pre-plant/FIFO/symlink class on
+    PID-guessable names is dead;
+  - `mv`, `readlink`, `install`, `findmnt`, `swapon`, `rm`, `cat` (and `shred`) are resolved once
+    at startup and run by absolute path, so a plant early in PATH can no longer publish the
+    plaintext elsewhere, fake the `ram_ok` tmpfs/no-swap gate or skip a symlink refusal (cosmetic
+    helpers audited and left by name; listed in the `bin/svi` comment);
+  - `unseal`/`passwd`/`init`/`verify` now ask the guard ITSELF before any passphrase prompt: an
+    installed vkt's daemon must answer ok+armed+enforce on its ctl socket (queried directly — the
+    human-text `vkt status` CLI is never run) and ANY other outcome (no socket, no listener,
+    timeout, garbage) closes the gate; a box without a vkt binary skips the check (like the age
+    check). Override `SVI_ALLOW_NO_VKT=1` in the config **file** only, never from the
+    environment; `SVI_VKT_BIN`/`SVI_VKT_CTL` (file-only, DIAGNOSTIC) shift the probe;
+  - the secret name `identity.json` is an alias of `identity` everywhere (it used to slip past
+    the keypair/pubkey gates of `unseal`/`seal`);
+  - `svi-attest` also copies and hashes the rest of the tools `svi-collect` execs on the server
+    (`lsblk awk head sed sort journalctl dumpe2fs findmnt systemctl efibootmgr readlink cut cat
+    uptime`), so a swapped one of those surfaces as a checked difference instead of quietly
+    deciding what attestation reports.
 
 ## License
 
