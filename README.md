@@ -294,7 +294,7 @@ If your validator starts on a throwaway identity and you switch it to the staked
 ```
 sudo svi unseal
 sudo agave-validator --ledger /mnt/ledger set-identity /run/svi/identity.json                        # Agave
-sudo firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json            # Firedancer (fdctl for Frankendancer)
+sudo firedancer set-identity --config /etc/firedancer/config.toml /run/svi/identity.json            # Firedancer
 sudo svi wipe
 ```
 
