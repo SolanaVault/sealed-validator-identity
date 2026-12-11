@@ -22,7 +22,7 @@
 set -euo pipefail
 umask 077
 
-SVI_VERSION=0.3.6
+SVI_VERSION=0.3.7
 # helpers come from the system, never from the caller's PATH; exported FIRST so even the earliest
 # lookups (readlink here, the `need` checks) resolve from root-owned directories
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -65,10 +65,11 @@ sanitize_env(){ local pair name keep=() dirty=0        # "$@" = svi's own comman
     name=${pair%%=*}
     if [[ $pair == *=* && $KEEPENV == *" $name "* ]]; then keep+=("$pair"); else dirty=1; fi
   done < /proc/self/environ
-  # NAME=VALUE parsing ends at $SELF, the first operand without = (a lone - only means -i again,
-  # parsing continues past it - kept because older env accept it there; args with = come after
-  # the command and are argv anyway)
-  if ((dirty)); then exec "$ENV_BIN" -i ${keep[@]+"${keep[@]}"} - "$SELF" ${1+"$@"}; fi; }
+  # NAME=VALUE parsing ends at $SELF, the first operand without = (args with = come after the
+  # command and are argv anyway). No lone - before $SELF: GNU env (coreutils 9.4, Ubuntu 24.04)
+  # takes a - that follows NAME=VALUE pairs as the COMMAND, and every svi call died with
+  # "env: '-': No such file or directory" (rc 127).
+  if ((dirty)); then exec "$ENV_BIN" -i ${keep[@]+"${keep[@]}"} "$SELF" ${1+"$@"}; fi; }
 sanitize_env ${1+"$@"}
 # these settings arrive only from the config (README: config is data); the environment must never
 # supply them, not even via the sanitize fast path (defense deeper than the keep-list omitting
